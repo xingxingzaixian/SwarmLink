@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
@@ -66,6 +67,11 @@ type ShareApp struct {
 
 	// MaxItems 是单条共享的条目上限（0 = 用 share.MaxItems）。
 	MaxItems int
+	// ServerPolicy 返回服务端下发的策略（C-07），nil 表示未接入增强服务端。
+	//
+	// 用它执行 info_item_limit：清单最终要托管到服务端，超过上限的共享
+	// 本地发布成功、对方却永远看不到 —— 这是最需要提前拦下的一类「假成功」。
+	ServerPolicy ports.ServerPolicySource
 	// MaxPullPaths 是单次拉取请求允许的文件数上限（0 = 默认 200）。
 	MaxPullPaths int
 	// IndexTimeout / PullTimeout 是等待对端响应的超时。
@@ -90,6 +96,33 @@ type ShareApp struct {
 	// local 是本地共享摘要缓存：ANNOUNCE 构造在广播循环里、每个网卡
 	// 都要取一次，不该每次都去查一次数据库。
 	local []share.Summary
+
+	// server 是共享索引托管通道（C-02）。nil 表示未接入增强服务端 ——
+	// 此时一切行为与过去完全一致（owner 离线就看不到别人的共享）。
+	//
+	// 用 SetServer 注入而不是导出字段：组合根在 Start 之后才注入，
+	// 而后台拉取循环每 5 秒会读它一次 —— 裸字段就是一处数据竞争。
+	serverMu sync.RWMutex
+	server   ports.ServerShareHost
+
+	// blobs 是内容托管通道（C-04）：共享方离线时从这里回源下载。
+	blobMu sync.RWMutex
+	blobs  ports.BlobHost
+
+	// hostMu 串行化托管操作，保证「先发布的清单不会被后到的旧清单覆盖」：
+	// 发布/刷新/改可见性都会触发一次全量推送，顺序错了服务端就会停在旧快照。
+	hostMu sync.Mutex
+	// hosted 是服务端托管清单的本地快照。
+	//
+	// 必须缓存：Remote() 在界面每次刷新时调用，直接在里面发网络请求
+	// 等于把「渲染列表」变成一次 RTT，服务端一慢整个界面就卡住。
+	hosted []RemoteShare
+
+	// hostedOK 记录本机每条共享最近一次托管是否成功。
+	//
+	// 没有它，界面只能显示「我发布了」，用户无从知道「别人离线时能不能看到」；
+	// 而托管失败（配额、未连接）恰恰是最需要解释的那一类状态。
+	hostedOK map[string]bool
 }
 
 // NewShareApp 构造共享应用。
@@ -119,6 +152,7 @@ func NewShareApp(
 		PullTimeout:  defaultPullTimeout,
 		indexWait:    make(map[string]chan protocol.ShareIndexResp),
 		pullWait:     make(map[string]chan protocol.SharePullResp),
+		hostedOK:     make(map[string]bool),
 	}
 }
 
@@ -128,6 +162,7 @@ func (a *ShareApp) Start(ctx context.Context) {
 		a.ctx = ctx
 	}
 	a.reloadLocal()
+	a.startHostLoop()
 }
 
 // ---------------------------------------------------------------------------
@@ -142,6 +177,18 @@ type PublishRequest struct {
 	Name string
 	// Visibility 是可见性规则（零值回落成「指定人」，安全默认值）。
 	Visibility share.Visibility
+}
+
+// serverInfoItemLimit 返回服务端允许的单条共享条目数（0 表示不限/无策略）。
+func (a *ShareApp) serverInfoItemLimit() int {
+	if a.ServerPolicy == nil {
+		return 0
+	}
+	pol, ok := a.ServerPolicy()
+	if !ok {
+		return 0
+	}
+	return pol.InfoItemLimit
 }
 
 // Publish 发布一条共享：扫描根目录、生成清单、落库，并立刻广播一次摘要。
@@ -181,6 +228,14 @@ func (a *ShareApp) Publish(ctx context.Context, req PublishRequest) (share.Share
 	items, total, err := a.scan(abs, st.IsDir())
 	if err != nil {
 		return share.Share{}, err
+	}
+
+	// 服务端信息托管条目上限：超限的清单传不上去（服务端整条拒绝），
+	// 而本地已经显示「发布成功」—— 对方只会看到一条空共享。
+	if limit := a.serverInfoItemLimit(); limit > 0 && len(items) > limit {
+		return share.Share{}, fmt.Errorf(
+			"share: 该共享包含 %d 个条目，超过服务端允许的 %d（请拆分目录后再发布）",
+			len(items), limit)
 	}
 
 	now := a.clk.Now()
@@ -333,11 +388,510 @@ func (a *ShareApp) afterChange(shareID, action string) {
 	if a.Announce != nil {
 		a.Announce()
 	}
+	// 本地变更顺手同步到服务端：发布/刷新/改可见性/取消四个入口都经过
+	// 这里，漏掉任何一个都会让「owner 离线时看到的清单」永远停在旧版本。
+	a.syncHosted(shareID)
 	if a.bus != nil {
 		a.bus.Publish(eventbus.TopicShareUpdated, eventbus.ShareUpdated{
 			ShareID: shareID, Action: action,
 		})
 	}
+}
+
+// ---------------------------------------------------------------------------
+// 共享索引托管（C-02 / L-A）
+// ---------------------------------------------------------------------------
+
+const (
+	// hostRefreshInterval 是拉取托管清单的节拍。
+	//
+	// 与摘要广播的 45 秒对齐：托管清单只在「别人的共享」列表里补位，
+	// 而那份列表本来就随通告刷新；比通告更勤只会白花请求。
+	hostRefreshInterval = 45 * time.Second
+	// hostTimeout 是单次托管操作的超时。
+	//
+	// 比 P2P 的清单请求宽：一次发布要带上万条索引，服务端要落库。
+	hostTimeout = 15 * time.Second
+)
+
+// SetServer 注入共享索引托管通道（组合根调用）。
+func (a *ShareApp) SetServer(h ports.ServerShareHost) {
+	a.serverMu.Lock()
+	a.server = h
+	a.serverMu.Unlock()
+}
+
+// serverHost 取托管通道；未注入时返回 nil。
+func (a *ShareApp) serverHost() ports.ServerShareHost {
+	a.serverMu.RLock()
+	defer a.serverMu.RUnlock()
+	return a.server
+}
+
+// SetBlobHost 注入内容托管通道（组合根调用）。
+func (a *ShareApp) SetBlobHost(h ports.BlobHost) {
+	a.blobMu.Lock()
+	a.blobs = h
+	a.blobMu.Unlock()
+}
+
+func (a *ShareApp) blobHost() ports.BlobHost {
+	a.blobMu.RLock()
+	defer a.blobMu.RUnlock()
+	return a.blobs
+}
+
+// syncHosted 把一条共享的当前状态同步到服务端（异步）。
+//
+// 异步的原因：Publish 本身已经做过一次全目录 stat，用户点下「发布」后
+// 再等一次网络往返会以为程序卡死；而托管是增强能力，失败不影响本地分享。
+// 用 hostMu 串行：发布后紧接着刷新索引会产生两次推送，乱序会让服务端
+// 停在旧清单上（replace=true 的语义就是「以最后一次为准」）。
+func (a *ShareApp) syncHosted(shareID string) {
+	srv := a.serverHost()
+	if srv == nil {
+		return
+	}
+	go func() {
+		a.hostMu.Lock()
+		defer a.hostMu.Unlock()
+
+		ctx, cancel := context.WithTimeout(a.ctx, hostTimeout)
+		defer cancel()
+
+		sh, ok := a.repo.Get(shareID)
+		if !ok {
+			// 已取消共享：托管索引也要删掉，否则别人列表里会留一条
+			// 「点进去什么都没有」的幽灵条目，直到保留期结束。
+			if err := srv.RemoveShare(ctx, shareID); err != nil && a.lg != nil {
+				a.lg.Debug("share: 取消托管失败", "share_id", shareID, "err", err)
+			}
+			a.dropHosted(shareID)
+			a.setHostedOK(shareID, false)
+			return
+		}
+
+		res, err := srv.PublishShare(ctx, sh.ID, sh.Name,
+			toServerVisibility(sh.Visibility), toServerItems(sh.Items))
+		if err != nil {
+			if a.lg != nil {
+				a.lg.Info("share: 托管索引推送失败（本地共享不受影响）",
+					"share_id", shareID, "err", err)
+			}
+			a.dropHosted(shareID)
+			a.setHostedOK(shareID, false)
+			return
+		}
+		if !res.OK {
+			// 服务端的拒绝原因（条目上限等）必须能到达用户，而不是只进日志。
+			if a.lg != nil {
+				a.lg.Warn("share: 服务端拒绝托管索引",
+					"share_id", shareID, "reason", res.Reason)
+			}
+			a.dropHosted(shareID)
+			a.setHostedOK(shareID, false)
+			return
+		}
+		a.setHostedOK(shareID, true)
+		if a.lg != nil {
+			a.lg.Info("share: 托管索引已同步",
+				"share_id", shareID, "items", res.ItemCount, "total", res.TotalSize)
+		}
+	}()
+}
+
+// startHostLoop 周期拉取托管清单（Start 调用一次）。
+//
+// 不检查 server 是否为 nil：组合根可能在 Start 之后才注入（服务端通道
+// 依赖其它 App 装配完成），这里按「每次拉取时再判断」处理更稳。
+func (a *ShareApp) startHostLoop() {
+	go func() {
+		// 连接建立的时间不确定（自动发现最长 60 秒），先用短节拍等它：
+		// 固定 45 秒的话，用户启动后要等将近一分钟才看到别人的托管共享。
+		if !a.waitFirstHosted() {
+			return
+		}
+		t := time.NewTicker(hostRefreshInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-a.ctx.Done():
+				return
+			case <-t.C:
+				a.refreshHosted()
+			}
+		}
+	}()
+}
+
+// waitFirstHosted 以 5 秒节拍等待第一份托管清单；返回 false 表示 ctx 已取消。
+func (a *ShareApp) waitFirstHosted() bool {
+	t := time.NewTicker(5 * time.Second)
+	defer t.Stop()
+	for {
+		if a.refreshHosted() {
+			return true
+		}
+		select {
+		case <-a.ctx.Done():
+			return false
+		case <-t.C:
+		}
+	}
+}
+
+// refreshHosted 用服务端清单重建本地快照；返回是否成功拉到。
+func (a *ShareApp) refreshHosted() bool {
+	srv := a.serverHost()
+	if srv == nil || !srv.Connected() {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(a.ctx, hostTimeout)
+	defer cancel()
+
+	list, err := srv.ListShares(ctx, "")
+	if err != nil {
+		if a.lg != nil {
+			a.lg.Debug("share: 拉取托管清单失败", "err", err)
+		}
+		return false
+	}
+	groups := a.myGroupIDs()
+	out := make([]RemoteShare, 0, len(list))
+	for _, s := range list {
+		// 自己的共享在「我的共享」里已经有一份，托管清单里再出现一次
+		// 会让同一条共享在两个分组里各显示一遍。
+		if strings.EqualFold(s.OwnerID, a.self.String()) {
+			continue
+		}
+		if !a.hostedVisible(s, groups) {
+			continue
+		}
+		out = append(out, a.hostedRemote(s))
+	}
+	a.mu.Lock()
+	a.hosted = out
+	a.mu.Unlock()
+	return true
+}
+
+// hostedRemote 把服务端的共享元数据转成列表项。
+func (a *ShareApp) hostedRemote(s ports.ServerShareSummary) RemoteShare {
+	owner := strings.ToLower(strings.TrimSpace(s.OwnerID))
+	rs := RemoteShare{
+		Summary: share.Summary{
+			ShareID:   s.ShareID,
+			Name:      s.Name,
+			OwnerID:   owner,
+			OwnerName: a.peerName(owner),
+			FileCount: s.ItemCount,
+			TotalSize: s.TotalSize,
+			// 服务端只会把「我能看到」的共享给我，对接收方而言它就是公开的；
+			// 精确的可见性（指定人/群组）只有 owner 端知道，展示成「全部」
+			// 是接收方视角下唯一诚实的说法。
+			Visibility: share.Visibility{Type: share.VisibilityAll},
+		},
+		Hosted: true,
+		Online: a.peerReachable(owner),
+	}
+	return rs
+}
+
+// hostedVisible 是「服务端托管」来源的二次可见性校验。
+//
+// 服务端只按 all/private 过滤，它不可能知道谁在白名单里、谁在群里。
+// 因此：
+//   - private 一律不展示（服务端本来就只回给 owner，这里只是纵深防御）；
+//   - 如果本地目录里见过这条共享的摘要，就用摘要里的权威可见性再判一次 ——
+//     这能挡住「服务端把一条指定人共享误标成 all」这类越权；
+//   - 从未见过摘要时只能信服务端（没有别的信息源）。
+func (a *ShareApp) hostedVisible(s ports.ServerShareSummary, groups []string) bool {
+	if strings.EqualFold(s.Visibility, "private") {
+		return false
+	}
+	owner, err := identity.ParseNodeID(s.OwnerID)
+	if err != nil || a.dir == nil {
+		return true
+	}
+	p, ok := a.dir.Get(owner)
+	if !ok {
+		return true
+	}
+	for _, sum := range p.Shares {
+		if sum.ShareID == s.ShareID {
+			return sum.VisibleTo(a.self.String(), groups)
+		}
+	}
+	return true
+}
+
+// hostedSnapshot 返回托管列表的副本。
+func (a *ShareApp) hostedSnapshot() []RemoteShare {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := make([]RemoteShare, len(a.hosted))
+	copy(out, a.hosted)
+	return out
+}
+
+// MarkHosted 回填文件的 SHA-256（托管成功后调用）并重新发布索引。
+//
+// 为什么必须回填：接收方只有从托管清单里拿到 hash，才能用 BLOB_GET 回源
+// （服务端按内容哈希定位）。hash 不上行，内容托管等于白传。
+func (a *ShareApp) MarkHosted(shareID, relPath, hash string, size int64) error {
+	return a.setItemHash(shareID, relPath, hash, size)
+}
+
+// ClearHosted 清掉文件的哈希标记（取消托管后调用）。
+func (a *ShareApp) ClearHosted(shareID, relPath string) error {
+	return a.setItemHash(shareID, relPath, "", 0)
+}
+
+func (a *ShareApp) setItemHash(shareID, relPath, hash string, size int64) error {
+	sh, ok := a.repo.Get(shareID)
+	if !ok {
+		return fmt.Errorf("share: 共享不存在（%s）", shareID)
+	}
+	found := false
+	for i := range sh.Items {
+		if sh.Items[i].Path != relPath {
+			continue
+		}
+		sh.Items[i].Hash = hash
+		if size > 0 {
+			sh.Items[i].Size = size
+		}
+		found = true
+		break
+	}
+	if !found {
+		return fmt.Errorf("share: 共享索引中没有该文件（%s）", relPath)
+	}
+	sh.UpdatedAt = a.clk.Now()
+	if err := a.repo.Upsert(sh); err != nil {
+		return err
+	}
+	a.afterChange(shareID, "hosted")
+	return nil
+}
+
+// IsHosted 报告本机某条共享最近一次托管是否成功。
+//
+// 只反映「最近一次推送的结果」：服务端清理（保留期）不会回调客户端，
+// 所以 true 的含义是「最后我们知道它是成功的」，而不是强一致。
+func (a *ShareApp) IsHosted(shareID string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.hostedOK[shareID]
+}
+
+func (a *ShareApp) setHostedOK(shareID string, ok bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.hostedOK == nil {
+		a.hostedOK = make(map[string]bool)
+	}
+	if !ok {
+		delete(a.hostedOK, shareID)
+		return
+	}
+	a.hostedOK[shareID] = true
+}
+
+// dropHosted 从快照里移除一条（取消共享后立刻生效，不等下一个节拍）。
+func (a *ShareApp) dropHosted(shareID string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := a.hosted[:0]
+	for _, s := range a.hosted {
+		if s.ShareID != shareID {
+			out = append(out, s)
+		}
+	}
+	a.hosted = out
+}
+
+// peerReachable 报告某节点此刻是否可 P2P 拨号。
+func (a *ShareApp) peerReachable(ownerHex string) bool {
+	id, err := identity.ParseNodeID(ownerHex)
+	if err != nil {
+		return false
+	}
+	_, _, ok := a.peerOf(id)
+	return ok
+}
+
+// peerName 取目录里的昵称（托管清单不带昵称）。
+func (a *ShareApp) peerName(ownerHex string) string {
+	id, err := identity.ParseNodeID(ownerHex)
+	if err != nil || a.dir == nil {
+		return ""
+	}
+	if p, ok := a.dir.Get(id); ok {
+		return p.DisplayName
+	}
+	return ""
+}
+
+// hostedItems 从服务端分页拉取整份清单。
+func (a *ShareApp) hostedItems(ctx context.Context, shareID string) ([]share.Item, error) {
+	srv := a.serverHost()
+	if srv == nil || !srv.Connected() {
+		return nil, fmt.Errorf("share: 未接入服务端，无法读取托管清单")
+	}
+	out := make([]share.Item, 0, 64)
+	offset := 0
+	for {
+		page, err := srv.ShareItems(ctx, shareID, offset, 500)
+		if err != nil {
+			return nil, err
+		}
+		for _, it := range page.Items {
+			clean, err := share.CleanRelPath(it.Path)
+			if err != nil {
+				// 与 P2P 清单同一条规则：畸形路径丢一条，而不是让整份清单打不开。
+				continue
+			}
+			out = append(out, share.Item{
+				Path: clean, Name: it.Name, Size: it.Size,
+				Hash: it.Hash, MTime: it.MTime, IsDir: it.IsDir,
+			})
+		}
+		if len(page.Items) == 0 {
+			break
+		}
+		offset += len(page.Items)
+		if page.Total > 0 && offset >= page.Total {
+			break
+		}
+		if len(out) >= share.MaxItems {
+			break
+		}
+	}
+	return out, nil
+}
+
+// downloadFromHosted 在共享方离线时从服务端内容托管拉取（C-04）。
+//
+// 只下「托管过且有哈希」的文件：清单里没哈希的条目代表内容从未上传，
+// 服务端也没有它的字节 —— 这种条目必须逐条报出原因，而不是让整次
+// 下载以一个笼统的失败结束。
+func (a *ShareApp) downloadFromHosted(ctx context.Context, remote RemoteShare, shareID string, paths []string) (DownloadResult, error) {
+	label := a.ownerLabel(remote.OwnerID, remote.OwnerName)
+	host := a.blobHost()
+	if host == nil || !host.Connected() {
+		return DownloadResult{}, fmt.Errorf(
+			"share: 共享方不在线（%s），且未接入服务端内容托管", label)
+	}
+	if a.transfer == nil {
+		return DownloadResult{}, errors.New("share: 传输服务未就绪")
+	}
+
+	items, err := a.hostedItems(ctx, shareID)
+	if err != nil {
+		return DownloadResult{}, fmt.Errorf("share: 共享方不在线（%s），读取托管清单失败: %w", label, err)
+	}
+	ownerID, err := identity.ParseNodeID(remote.OwnerID)
+	if err != nil {
+		return DownloadResult{}, fmt.Errorf("share: 共享方标识非法: %w", err)
+	}
+
+	res := DownloadResult{BatchID: message.NewID()}
+	seen := make(map[string]struct{})
+	queue := make([]share.Item, 0, len(paths))
+
+	for _, raw := range paths {
+		clean, cerr := share.CleanRelPath(raw)
+		if cerr != nil {
+			res.Rejected = append(res.Rejected, raw)
+			continue
+		}
+		matched := false
+		for _, it := range items {
+			if it.IsDir || it.Hash == "" {
+				continue
+			}
+			if it.Path != clean && !strings.HasPrefix(it.Path, clean+"/") {
+				continue
+			}
+			matched = true
+			if _, dup := seen[it.Path]; dup {
+				continue
+			}
+			seen[it.Path] = struct{}{}
+			queue = append(queue, it)
+		}
+		if !matched {
+			res.Rejected = append(res.Rejected, clean+"（未托管到服务端）")
+		}
+	}
+	if len(queue) == 0 {
+		// 全部落选时不报错：Rejected 已经说明每一条为什么不能下，
+		// 再抛一个错误只会让界面把它显示成「下载失败」而盖掉原因。
+		return res, nil
+	}
+	res.Accepted = len(queue)
+
+	root := a.batchRootName(remote)
+	go a.runHostedDownloads(res.BatchID, ownerID, root, queue)
+	return res, nil
+}
+
+// runHostedDownloads 逐个下载（不并发）。
+//
+// 服务端 BLOB_GET 是「一问一答推流」，同一条连接同时只能有一个下载流，
+// 并发只会在适配器的锁上排队；顺序执行还能让进度条一次只对应一个文件。
+func (a *ShareApp) runHostedDownloads(batchID string, ownerID identity.NodeID, root string, items []share.Item) {
+	for _, it := range items {
+		item := it
+		rel := item.Path
+		if root != "" {
+			// 与 P2P 落点保持一致：根目录是共享名，而不是把文件平铺进下载目录。
+			rel = root + "/" + item.Path
+		}
+		_, err := a.transfer.DownloadFromBlob(context.Background(), BlobDownloadRequest{
+			ShareID:  "",
+			PeerID:   ownerID,
+			BatchID:  batchID,
+			RelPath:  rel,
+			FileName: item.Name,
+			FileHash: item.Hash,
+			FileSize: item.Size,
+			Open: func(ctx context.Context) (ports.BlobReader, error) {
+				host := a.blobHost()
+				if host == nil {
+					return nil, errors.New("share: 未接入服务端内容托管")
+				}
+				return host.Open(ctx, item.Hash)
+			},
+		})
+		if err != nil && a.lg != nil {
+			a.lg.Warn("share: 托管内容下载失败", "path", item.Path, "err", err)
+		}
+	}
+}
+
+// toServerVisibility 把客户端可见性映射成服务端的取值。
+//
+// 服务端只有 all / private：它不知道谁在群组里、谁在白名单里，
+// 「指定人 / 仅群组」只能降级成 private（只有 owner 自己看得到）。
+// 这是安全方向上的降级，反过来把 private 映射成 all 就是泄露。
+func toServerVisibility(v share.Visibility) string {
+	if v.Normalize().Type == share.VisibilityAll {
+		return "all"
+	}
+	return "private"
+}
+
+func toServerItems(items []share.Item) []ports.ServerShareItem {
+	out := make([]ports.ServerShareItem, 0, len(items))
+	for _, it := range items {
+		out = append(out, ports.ServerShareItem{
+			Path: it.Path, Name: it.Name, Size: it.Size,
+			Hash: it.Hash, MTime: it.MTime, IsDir: it.IsDir,
+		})
+	}
+	return out
 }
 
 // selfName 取本机昵称（未注入时返回空串，由调用方回落）。
@@ -476,38 +1030,61 @@ type RemoteShare struct {
 	// 这个字段必须由后端算好交给界面：目录里的 state 与 LastAddr 是两个
 	// 字段的共同结论，让前端自己组合 = 把一条判定规则复制到第二个地方。
 	Online bool
+	// Hosted=true 表示这条共享是从【服务端托管索引】补出来的：
+	// 目录里没有它的摘要（owner 离线 / 从未通告过），但服务端有索引。
+	//
+	// 界面据此区分「可浏览但下载要等对方上线」与普通离线项。
+	Hosted bool
 }
 
 // Remote 列出他人共享，按「发布者在线 → 名称」排序。
 //
-// 遍历节点目录而不是单开一张远端共享表：摘要本来就随 ANNOUNCE 与目录交换
-// 落在目录条目上（见 peer.Peer.Shares），再造一张表就要再造一条同步路径。
+// 两个来源合并：
+//   - 节点目录里的摘要（P2P，实时，带完整可见性）；
+//   - 服务端托管清单（owner 离线时仍然存在，只有元数据）。
+//
+// 目录优先：它带权威的可见性与昵称，托管清单只补「目录里根本没有」的那些。
 func (a *ShareApp) Remote() []RemoteShare {
-	if a.dir == nil {
-		return nil
-	}
 	groups := a.myGroupIDs()
-	peers := a.dir.List(ports.PeerFilter{})
-	out := make([]RemoteShare, 0, len(peers))
-	for _, p := range peers {
-		if len(p.Shares) == 0 || p.NodeID == a.self {
+	var out []RemoteShare
+
+	if a.dir != nil {
+		peers := a.dir.List(ports.PeerFilter{})
+		out = make([]RemoteShare, 0, len(peers))
+		for _, p := range peers {
+			if len(p.Shares) == 0 || p.NodeID == a.self {
+				continue
+			}
+			online := (p.State == peer.StateOnline || p.State == peer.StateDiscovered) && p.LastAddr != ""
+			for _, s := range p.Shares {
+				// 摘要里的 owner 与条目本身的 owner 必须一致：不一致说明这条摘要
+				// 是别的节点转述错了（或被人塞进来的），宁可不显示也不显示错。
+				if !strings.EqualFold(s.OwnerID, p.NodeID.String()) {
+					continue
+				}
+				// 可见性过滤在这里做一次，在 HandleIndexReq 里再做一次（那里是
+				// 权威判定）。这里只是「不给我看的就别出现在我列表里」。
+				if !s.VisibleTo(a.self.String(), groups) {
+					continue
+				}
+				out = append(out, RemoteShare{Summary: s, Online: online})
+			}
+		}
+	}
+
+	seen := make(map[string]struct{}, len(out))
+	for _, s := range out {
+		seen[s.ShareID] = struct{}{}
+	}
+	for _, h := range a.hostedSnapshot() {
+		if _, ok := seen[h.ShareID]; ok {
 			continue
 		}
-		online := (p.State == peer.StateOnline || p.State == peer.StateDiscovered) && p.LastAddr != ""
-		for _, s := range p.Shares {
-			// 摘要里的 owner 与条目本身的 owner 必须一致：不一致说明这条摘要
-			// 是别的节点转述错了（或被人塞进来的），宁可不显示也不显示错。
-			if !strings.EqualFold(s.OwnerID, p.NodeID.String()) {
-				continue
-			}
-			// 可见性过滤在这里做一次，在 HandleIndexReq 里再做一次（那里是
-			// 权威判定）。这里只是「不给我看的就别出现在我列表里」。
-			if !s.VisibleTo(a.self.String(), groups) {
-				continue
-			}
-			out = append(out, RemoteShare{Summary: s, Online: online})
-		}
+		// Online 按当前目录状态重算：快照最长已经 45 秒，期间对方可能上线。
+		h.Online = a.peerReachable(h.OwnerID)
+		out = append(out, h)
 	}
+
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Online != out[j].Online {
 			return out[i].Online
@@ -592,8 +1169,16 @@ func (a *ShareApp) Items(ctx context.Context, shareID string) ([]share.Item, err
 	if !ok {
 		return nil, fmt.Errorf("share: 找不到这条共享（可能已取消或对我不可见）")
 	}
+	label := a.ownerLabel(remote.OwnerID, remote.OwnerName)
 	if !remote.Online {
-		return nil, fmt.Errorf("share: 共享方不在线（%s）", a.ownerLabel(remote.OwnerID, remote.OwnerName))
+		// owner 离线：改读服务端托管索引（C-02）。清单是元数据，
+		// 所以能浏览；真正下载仍要等对方上线（内容托管在 M3）。
+		if items, err := a.hostedItems(ctx, shareID); err == nil {
+			return items, nil
+		} else if a.lg != nil {
+			a.lg.Debug("share: 托管清单拉取失败", "share_id", shareID, "err", err)
+		}
+		return nil, fmt.Errorf("share: 共享方不在线（%s），且服务端没有托管它的清单", label)
 	}
 	ownerID, err := identity.ParseNodeID(remote.OwnerID)
 	if err != nil {
@@ -770,7 +1355,10 @@ func (a *ShareApp) Download(ctx context.Context, shareID string, paths []string)
 		return DownloadResult{}, fmt.Errorf("share: 找不到这条共享（可能已取消或对我不可见）")
 	}
 	if !remote.Online {
-		return DownloadResult{}, fmt.Errorf("share: 共享方不在线（%s）", a.ownerLabel(remote.OwnerID, remote.OwnerName))
+		// 三级取源的第二级：服务端内容托管（C-04）。
+		// 这里不直接报「共享方不在线」—— 只要文件托管过就能下，
+		// 没托管的那些逐条给出原因，比一句笼统的失败有用得多。
+		return a.downloadFromHosted(ctx, remote, shareID, paths)
 	}
 	ownerID, err := identity.ParseNodeID(remote.OwnerID)
 	if err != nil {

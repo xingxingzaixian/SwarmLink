@@ -103,6 +103,14 @@ type Job struct {
 	Error     string
 	CreatedAt time.Time
 	UpdatedAt time.Time
+
+	// ViaRelay 标记这条任务正在（或曾经）走服务端兜底中继（C-06）。
+	//
+	// 它必须落库：界面要明确区分「直连」与「经服务器转发」——
+	// 后者会消耗服务器带宽、有速率限制，用户有权知道这次传输不是点对点的。
+	// 一旦本次尝试走了中继就置位并保持（重试回退到直连时也不清），
+	// 因为它描述的是「这条任务曾经经过服务器」。
+	ViaRelay bool
 }
 
 // ChunkCount 计算总块数（向上取整）。

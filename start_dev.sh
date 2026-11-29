@@ -53,7 +53,7 @@ done
 if [ -n "$missing" ]; then
 	die "缺少必需命令：${missing# }" \
 		"go      https://go.dev/dl/" \
-		"npm     https://nodejs.org/  Node 20 或更高，npm 随 Node 一起安装" \
+		"npm     https://nodejs.org/  Node 24 或更高（见 frontend/.nvmrc），npm 随 Node 一起安装" \
 		"wails3  ${install_hint}"
 fi
 

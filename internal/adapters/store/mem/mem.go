@@ -45,11 +45,15 @@ type Messages struct {
 	// 会被整条跳过」的写法。两个实现对等是本仓的测试策略，所以这里补上它。
 	seq     map[string]int64
 	nextSeq int64
+	// serverCursor 是服务端离线消息的同步游标（C-01），语义见
+	// ports.ServerCursorStore：只前进不后退，0 表示从未同步过。
+	serverCursor int64
 }
 
 var (
-	_ ports.ChatStore    = (*Messages)(nil)
-	_ ports.TransferRepo = (*Messages)(nil)
+	_ ports.ChatStore         = (*Messages)(nil)
+	_ ports.TransferRepo      = (*Messages)(nil)
+	_ ports.ServerCursorStore = (*Messages)(nil)
 )
 
 // NewMessages 创建消息仓储。

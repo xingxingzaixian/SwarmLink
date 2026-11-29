@@ -363,3 +363,40 @@ func itoa(n int) string {
 	}
 	return string(buf[i:])
 }
+
+// 服务端离线消息的同步游标（C-01）必须语义一致：
+// 未写入过返回 0、只前进不后退。这两条决定了「重启后是否重复拉取」，
+// 而 mem 会在测试里替身 sqlite 跑遍全仓用例，分叉只能在用户机器上暴露。
+func TestServerCursorParity(t *testing.T) {
+	type cursorStore interface {
+		ServerCursor() (int64, error)
+		SetServerCursor(int64) error
+	}
+
+	for name, repo := range newRepos(t) {
+		t.Run(name, func(t *testing.T) {
+			r, ok := repo.(cursorStore)
+			if !ok {
+				t.Fatalf("%s 未实现 ServerCursorStore", name)
+			}
+			if v, err := r.ServerCursor(); err != nil || v != 0 {
+				t.Fatalf("初始游标应为 (0,nil)，got (%d,%v)", v, err)
+			}
+			if err := r.SetServerCursor(5); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.SetServerCursor(3); err != nil {
+				t.Fatal(err)
+			}
+			if v, _ := r.ServerCursor(); v != 5 {
+				t.Fatalf("游标不得后退，got %d", v)
+			}
+			if err := r.SetServerCursor(9); err != nil {
+				t.Fatal(err)
+			}
+			if v, _ := r.ServerCursor(); v != 9 {
+				t.Fatalf("游标应前进到 9，got %d", v)
+			}
+		})
+	}
+}

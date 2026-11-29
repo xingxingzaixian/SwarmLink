@@ -31,3 +31,4 @@ frontend/dist/
 .vscode/
 test/
 plan/
+.vfox/

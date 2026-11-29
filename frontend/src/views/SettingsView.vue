@@ -16,10 +16,21 @@
  *   - 保存成功即关闭弹层、结果交给全局轻提示（见 save 的注释）。
  */
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { Clipboard } from '@wailsio/runtime'
 
 import Icon from '../components/Icon.vue'
 import ShortcutEditor from '../components/ShortcutEditor.vue'
-import { getApi, type SeedTest, type SelfCheck, type Settings } from '../api'
+import {
+  getApi,
+  type DownloadPage,
+  type SeedTest,
+  type SelfCheck,
+  type ServerQuota,
+  type ServerStatus,
+  type Settings,
+  type TokenState
+} from '../api'
+import { fileSize } from '../utils/format'
 import { useAppearanceStore } from '../stores/appearance'
 import { useHotkeysStore } from '../stores/hotkeys'
 import { usePeersStore } from '../stores/peers'
@@ -47,7 +58,9 @@ type CatKey =
   | 'connect'
   | 'transfer'
   | 'seed'
+  | 'server'
   | 'update'
+  | 'download'
   | 'diag'
 
 interface Cat {
@@ -113,10 +126,22 @@ const CATS: Cat[] = [
     desc: '跨网段发现只认种子清单；这里配错了，跨网段就等于断网。'
   },
   {
+    key: 'server',
+    label: '服务端增强',
+    icon: 'globe',
+    desc: '跨网段实时消息、离线转发与内容托管的可选服务端。关闭不影响 P2P 直连。'
+  },
+  {
     key: 'update',
     label: '更新',
     icon: 'download',
     desc: '从局域网里版本更高的机器拉取安装包。默认开启，下载完成后再问你什么时候装。'
+  },
+  {
+    key: 'download',
+    label: '客户端下载',
+    icon: 'share',
+    desc: '把本机留存的安装包用网页发给别人：新同事用浏览器打开地址就能装，不必先有客户端。'
   },
   {
     key: 'diag',
@@ -171,6 +196,109 @@ async function load(): Promise<void> {
   void update.refresh().catch(() => {
     /* 拉不到就显示「—」，不影响其它设置项 */
   })
+  // 下载页状态同样单独拉：端口可能因占用回退过，配置里的数字未必是实际地址。
+  void loadDownloadPage()
+}
+
+// ---------------------------------------------------------------- 服务端增强
+
+const server = ref<ServerStatus | null>(null)
+const quota = ref<ServerQuota | null>(null)
+const loadingServer = ref(false)
+const serverToken = ref('')
+const tokenState = ref<TokenState | null>(null)
+const savingToken = ref(false)
+
+/** 令牌来源只报「有没有、在哪」，绝不回显内容。 */
+const tokenStateText = computed(() => {
+  if (!tokenState.value) return '未知'
+  const parts: string[] = []
+  if (tokenState.value.stored) parts.push('系统凭据里有一份')
+  if (tokenState.value.envSet) parts.push('环境变量里有一份')
+  return parts.length ? parts.join('，') : '未配置'
+})
+
+const serverStateText = computed(() => {
+  switch (server.value?.state) {
+    case 'connected':
+      return '已连接'
+    case 'rejected':
+      return '被拒绝'
+    case 'disabled':
+      return '未启用'
+    case 'discovering':
+      return '连接中'
+    default:
+      return '未知'
+  }
+})
+
+/**
+ * 状态色与语义对齐：
+ * - 已连接是 ok；被拒绝必须是 bad —— 那是用户要改配置的事，不是「等一等」；
+ * - 未启用/连接中是 faint：不是故障，只是还没开或还在探测。
+ */
+const serverStateTone = computed(() => {
+  const s = server.value?.state
+  if (s === 'connected') return 'ok'
+  if (s === 'rejected') return 'bad'
+  return 'faint'
+})
+
+/**
+ * 发现地址用多行文本编辑：跨网段时要填多个广播/组播落地地址，
+ * 逐行输入比「一个逗号分隔的输入框」好查错（与种子清单同一取向）。
+ */
+function setServerAddrs(e: Event): void {
+  const el = e.target as HTMLTextAreaElement
+  if (!settings.value) return
+  settings.value.serverDiscoverAddrs = lines(el.value)
+}
+
+async function loadServerStatus(): Promise<void> {
+  loadingServer.value = true
+  try {
+    const api = await getApi()
+    server.value = await api.serverStatus()
+    // 配额是一次真实的服务端往返：没连上时它会失败，
+    // 而「未知」本身也是有效信息，不该把整页状态一起打掉。
+    quota.value = await api.serverUsage().catch(() => null)
+    tokenState.value = await api.serverTokenState().catch(() => null)
+  } catch {
+    /* 拉不到就保留上一份，不覆盖成空 */
+  } finally {
+    loadingServer.value = false
+  }
+}
+
+/**
+ * 保存令牌到系统凭据。
+ *
+ * 存完立刻清空输入框：令牌是凭据，不该在界面上多停留一秒。
+ */
+async function saveToken(): Promise<void> {
+  const token = serverToken.value.trim()
+  if (!token) return
+  savingToken.value = true
+  try {
+    const api = await getApi()
+    await api.setServerToken(token)
+    serverToken.value = ''
+    await loadServerStatus()
+  } finally {
+    savingToken.value = false
+  }
+}
+
+async function clearToken(): Promise<void> {
+  savingToken.value = true
+  try {
+    const api = await getApi()
+    await api.clearServerToken()
+    await loadServerStatus()
+  } finally {
+    savingToken.value = false
+  }
 }
 
 // ---------------------------------------------------------------- 外观 / 背景图
@@ -343,6 +471,64 @@ async function cancelUpdate(): Promise<void> {
   }
 }
 
+// ---------------------------------------------------------------- 局域网下载页
+
+/**
+ * 下载页状态（地址、端口、当前可下载的包）。
+ *
+ * 与更新状态分开拉：它是「别人的浏览器能不能取到包」，与「本机要不要升级」
+ * 是两条互不相干的链路，混进 UpdateState 只会让两边的事件都变复杂。
+ */
+const downloadPage = ref<DownloadPage | null>(null)
+
+/** 主地址：后端已按「内网优先」排好序，取第一个即可。 */
+const primaryDownloadUrl = computed(() => downloadPage.value?.urls[0] ?? '')
+
+async function loadDownloadPage(): Promise<void> {
+  try {
+    const api = await getApi()
+    downloadPage.value = await api.getDownloadPage()
+  } catch {
+    /* 拉不到就保留上一份：这一块是附加信息，不该把整页打掉 */
+  }
+}
+
+/**
+ * 写入剪贴板。
+ *
+ * 先走 Wails 的 Clipboard：它直接调平台 API，不像 navigator.clipboard
+ * 那样受「安全上下文 / 文档焦点」约束（设置弹层失焦时后者会被拒）。
+ */
+async function copyText(text: string): Promise<boolean> {
+  try {
+    await Clipboard.SetText(text)
+    return true
+  } catch {
+    /* 非 Wails 环境（降级预览）走下面这条 */
+  }
+  try {
+    await navigator.clipboard.writeText(text)
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function copyDownloadUrl(): Promise<void> {
+  const url = primaryDownloadUrl.value
+  if (!url) return
+  ui.notify((await copyText(url)) ? `已复制：${url}` : '复制失败，请手动选中地址')
+}
+
+async function openDownloadPage(): Promise<void> {
+  try {
+    const api = await getApi()
+    await api.openDownloadPage()
+  } catch (e: any) {
+    ui.notify(String(e?.message ?? e) || '打开失败')
+  }
+}
+
 async function save(): Promise<void> {
   if (!settings.value) return
   saving.value = true
@@ -506,7 +692,18 @@ watch(
   }
 )
 
-onMounted(load)
+// 切到服务端页时刷新一次：连接状态可能在上次打开后已经变了。
+watch(cat, (v) => {
+  if (v === 'server') void loadServerStatus()
+  // 下载页同理：端口或包可能在别处变过（局域网更新会把新包推进来）。
+  if (v === 'download') void loadDownloadPage()
+})
+
+onMounted(async () => {
+  await load()
+  // 状态与配额都不阻塞设置项的渲染：它们晚到只影响这一块。
+  void loadServerStatus()
+})
 </script>
 
 <template>
@@ -638,6 +835,11 @@ onMounted(load)
           <input v-model="settings.notifyMinimizeToTray" type="checkbox" />
           <span>关闭时最小化到托盘</span>
         </label>
+        <p class="note">
+          勾选后点关闭按钮直接收进托盘；<b>不勾选</b>（默认）则每次关闭都问一句
+          「退出程序 / 最小化到托盘」，10 秒内没有选择就按「退出程序」处理。
+          托盘图标建不起来时不会询问（没有托盘图标还收起来，窗口就找不回来了）。
+        </p>
         <label class="check">
           <input v-model="settings.autoStart" type="checkbox" />
           <span>开机自启动</span>
@@ -779,6 +981,124 @@ onMounted(load)
         <p class="note">建议值 2：拉更多只是成倍增加流量，可靠性并不提高（ADR-011）。</p>
       </section>
 
+      <section v-else-if="cat === 'server'">
+        <label class="check">
+          <input v-model="settings.serverEnabled" type="checkbox" />
+          <span>启用服务端增强（跨网段实时消息、离线转发、内容托管）</span>
+        </label>
+        <p class="note">
+          关闭后 P2P 直连完全不受影响。服务端只是补充「两端不在同一网段」或
+          「对方离线」时的送达路径。保存后立即生效，无需重启。
+        </p>
+
+        <div class="pair">
+          <label>
+            <span>服务端地址（留空则由发现协议查找）</span>
+            <input
+              v-model="settings.serverAddr"
+              class="mono"
+              placeholder="192.168.1.50:2426"
+              spellcheck="false"
+            />
+          </label>
+          <label>
+            <span>心跳间隔（秒）</span>
+            <input v-model.number="settings.serverIntervalSec" type="number" min="5" max="180" />
+          </label>
+        </div>
+
+        <label class="check">
+          <input v-model="settings.serverAutoDiscover" type="checkbox" />
+          <span>未填地址时在网段内自动发现</span>
+        </label>
+        <label>
+          <span>发现地址（可选，每行一个，跨网段时填）</span>
+          <textarea
+            class="mono"
+            rows="2"
+            placeholder="192.168.2.255:9555"
+            spellcheck="false"
+            :value="settings.serverDiscoverAddrs.join('\n')"
+            @input="setServerAddrs"
+          ></textarea>
+        </label>
+        <label class="check">
+          <input v-model="settings.serverTLS" type="checkbox" />
+          <span>使用 TLS（服务端要求时必须开启）</span>
+        </label>
+        <p class="note">
+          令牌是凭据，不是普通设置：它不会写进 config.toml（便携模式会随盘带走）。
+          部署时也可以用环境变量 <code>SWARMLINK_SERVER_TOKEN</code> 注入，
+          它的优先级低于下面保存的系统凭据。
+        </p>
+
+        <label>
+          <span>服务端令牌（可选）</span>
+          <input
+            v-model="serverToken"
+            type="password"
+            placeholder="留空表示不使用令牌"
+            spellcheck="false"
+            autocomplete="off"
+          />
+        </label>
+        <div class="row">
+          <button class="btn btn-soft" :disabled="savingToken" @click="saveToken">
+            {{ savingToken ? '保存中…' : '保存到系统凭据' }}
+          </button>
+          <button class="btn btn-soft" :disabled="savingToken" @click="clearToken">清除</button>
+        </div>
+        <p class="note">
+          令牌只进系统凭据（Windows 走 DPAPI 加密），不写配置文件、不回显。当前：{{
+            tokenStateText
+          }}
+        </p>
+
+        <label>
+          <span>固定服务端指纹（可选）</span>
+          <input
+            v-model="settings.serverFingerprint"
+            class="mono"
+            placeholder="AA:BB:CC:…"
+            spellcheck="false"
+          />
+        </label>
+        <p class="note">
+          指纹是服务端的身份（公钥指纹）。填了它就只连这一台：发现通告与握手应答里
+          的指纹对不上会直接拒绝连接。留空 = 接受任何通过签名校验的服务端。
+        </p>
+
+        <div class="check-result">
+          <p :class="['line', serverStateTone]">
+            状态：{{ serverStateText
+            }}<template v-if="server?.detail"> · {{ server.detail }}</template>
+          </p>
+          <p v-if="server?.name || server?.addr" class="line faint">
+            {{ server?.name || server?.addr }}
+            <template v-if="server?.fingerprint">
+              · 指纹 <code class="mono">{{ server.fingerprint.slice(0, 16) }}…</code>
+            </template>
+          </p>
+          <p v-if="server?.policyKnown" class="line faint">
+            单文件上限 {{ server.maxFileSize > 0 ? fileSize(server.maxFileSize) : '不限' }} ·
+            信息条目上限 {{ server.infoItemLimit > 0 ? server.infoItemLimit : '不限' }} ·
+            消息保留 {{ server.messageRetentionDays }} 天
+          </p>
+          <p v-if="quota" class="line faint">
+            托管用量 {{ fileSize(quota.used) }} /
+            {{ quota.quota > 0 ? fileSize(quota.quota) : '不限' }}（{{ quota.refCount }} 个引用，
+            {{ quota.blobCount }} 个内容块）
+          </p>
+          <p v-if="server?.licenseEdition" class="line faint">
+            授权：{{ server.licenseEdition
+            }}{{ server.licenseValid ? '' : '（无效，功能受限）' }}
+          </p>
+        </div>
+        <button class="btn btn-soft" :disabled="loadingServer" @click="loadServerStatus">
+          <Icon name="refresh" :size="14" />{{ loadingServer ? '读取中…' : '刷新状态' }}
+        </button>
+      </section>
+
       <section v-else-if="cat === 'update'">
         <label class="check">
           <input v-model="settings.updateEnabled" type="checkbox" />
@@ -871,6 +1191,65 @@ onMounted(load)
         </div>
       </section>
 
+      <section v-else-if="cat === 'download'">
+        <label class="check">
+          <input v-model="settings.downloadPageEnabled" type="checkbox" />
+          <span>开启局域网下载页</span>
+        </label>
+        <label>
+          <span>端口（被占用时自动顺延）</span>
+          <input
+            v-model.number="settings.downloadPagePort"
+            type="number"
+            min="1"
+            max="65535"
+          />
+        </label>
+        <p class="note">
+          点下面的「保存」即时生效，不需要重启。别人在浏览器里输入下面的地址即可下载；
+          手机连同一个 WiFi 也能直接打开。
+        </p>
+
+        <div class="urows">
+          <div class="urow">
+            <span>服务状态</span>
+            <b v-if="downloadPage?.running" class="ok">
+              正在运行（端口 {{ downloadPage.port }}）
+            </b>
+            <b v-else-if="downloadPage?.enabled" class="warn">未启动</b>
+            <b v-else class="faint">已关闭</b>
+          </div>
+          <div v-for="u in downloadPage?.urls ?? []" :key="u" class="urow">
+            <span>访问地址</span>
+            <code class="mono">{{ u }}</code>
+          </div>
+          <div class="urow">
+            <span>可下载的包</span>
+            <b v-if="downloadPage?.version">
+              v{{ downloadPage.version }}（{{ formatBytes(downloadPage.size) }}）
+            </b>
+            <b v-else class="faint">本机暂无安装包</b>
+          </div>
+        </div>
+
+        <p v-if="downloadPage?.error" class="note">启动失败：{{ downloadPage.error }}</p>
+
+        <div class="uacts">
+          <button class="btn btn-soft" :disabled="!downloadPage?.running" @click="openDownloadPage">
+            <Icon name="share" :size="14" />在本机浏览器打开
+          </button>
+          <button class="btn btn-soft" :disabled="!primaryDownloadUrl" @click="copyDownloadUrl">
+            <Icon name="copy" :size="14" />复制地址
+          </button>
+        </div>
+
+        <p v-if="downloadPage && !downloadPage.version" class="note">
+          安装包会在安装本版本时自动留存在数据目录的 <b>updates</b> 子目录里；
+          也可以把安装包手工放进去（文件名形如 <b>swarmlink-1.2.3-installer.exe</b>），
+          页面刷新即可下载。
+        </p>
+      </section>
+
       <section v-else>
         <p class="note">
           <b>P-1</b> 任意两网段的种子 IP 之间可 TCP 直连（三层路由可达，非 NAT 隔离）。
@@ -890,6 +1269,10 @@ onMounted(load)
           </p>
           <p v-if="!selfCheck.performed" class="line faint">
             {{ selfCheck.p1Detail }}
+          </p>
+          <!-- P-3 失败不是故障：没有服务端时 P2P 照常工作，只是少了跨网段兜底。 -->
+          <p :class="['line', selfCheck.p3OK ? 'ok' : 'faint']">
+            P-3：{{ selfCheck.p3Detail }}
           </p>
           <p v-if="selfCheck.performed && selfCheck.seeds.length" class="line faint mono">
             种子 {{ selfCheck.seedCount }} 颗：{{ selfCheck.seeds.map(seedLine).join('、') }}
@@ -1182,6 +1565,11 @@ label.check>span {
 
 .urow .warn {
   color: var(--warn);
+}
+
+/* 「正在运行」用强调色：这套界面里「好」的状态只有这一个绿。 */
+.urow .ok {
+  color: var(--accent);
 }
 
 /* 「关于」那一段用虚线分隔：它是排障信息，不属于「更新」这条主流程。 */

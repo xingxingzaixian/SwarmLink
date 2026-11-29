@@ -27,7 +27,15 @@ func NewTransfers(db *DB) *Transfers { return &Transfers{db: db} }
 const transferColumns = `job_id, peer_id, file_name, file_size, file_hash, chunk_size, total_chunks,
                          direction, local_path, temp_path, completed, chunk_bitmap, status,
                          window_size, retry_count, wait_reason, next_try_at, error, created_at, updated_at,
-                         batch_id, rel_path, is_dir, resume_from`
+                         batch_id, rel_path, is_dir, resume_from, via_relay`
+
+// boolToInt 把布尔转成 SQLite 的 0/1（SQLite 没有布尔类型）。
+func boolToInt(b bool) int64 {
+	if b {
+		return 1
+	}
+	return 0
+}
 
 // UpsertJob 写入/更新传输任务。
 func (t *Transfers) UpsertJob(j transfer.Job) error {
@@ -36,8 +44,8 @@ func (t *Transfers) UpsertJob(j transfer.Job) error {
 INSERT INTO transfer_jobs(job_id, peer_id, file_name, file_size, file_hash, chunk_size, total_chunks,
                          direction, local_path, temp_path, completed, chunk_bitmap, status,
                          window_size, retry_count, wait_reason, next_try_at, error, created_at, updated_at,
-                         batch_id, rel_path, is_dir, resume_from)
-VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                         batch_id, rel_path, is_dir, resume_from, via_relay)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(job_id) DO UPDATE SET
   file_name    = excluded.file_name,
   file_size    = excluded.file_size,
@@ -57,13 +65,14 @@ ON CONFLICT(job_id) DO UPDATE SET
   rel_path     = excluded.rel_path,
   is_dir       = excluded.is_dir,
   resume_from  = excluded.resume_from,
+  via_relay    = excluded.via_relay,
   error        = excluded.error,
   updated_at   = excluded.updated_at`,
 			j.JobID, j.PeerID.String(), j.FileName, j.FileSize, j.FileHash, j.ChunkSize, j.TotalChunks,
 			string(j.Direction), j.LocalPath, j.TempPath, j.Completed, j.Bitmap.Bytes(), j.Status.DBStatus(),
 			j.WindowSize, j.RetryCount, string(j.WaitReason), msOf(j.NextTryAt), j.Error,
 			msOf(j.CreatedAt), msOf(j.UpdatedAt),
-			j.BatchID, j.RelPath, j.IsDir, j.ResumeFrom,
+			j.BatchID, j.RelPath, j.IsDir, j.ResumeFrom, boolToInt(j.ViaRelay),
 		)
 		return err
 	})
@@ -306,12 +315,13 @@ func scanTransfer(s rowScanner) (transfer.Job, error) {
 		batchID    string
 		relPath    string
 		isDir      int64
+		viaRelay   int64
 	)
 	if err := s.Scan(
 		&out.JobID, &peerID, &out.FileName, &out.FileSize, &out.FileHash, &out.ChunkSize,
 		&out.TotalChunks, &direction, &out.LocalPath, &tempPath, &out.Completed, &bitmap,
 		&status, &out.WindowSize, &out.RetryCount, &waitReason, &nextTryAt, &errMsg,
-		&createdAt, &updatedAt, &batchID, &relPath, &isDir, &out.ResumeFrom,
+		&createdAt, &updatedAt, &batchID, &relPath, &isDir, &out.ResumeFrom, &viaRelay,
 	); err != nil {
 		return out, err
 	}
@@ -329,6 +339,8 @@ func scanTransfer(s rowScanner) (transfer.Job, error) {
 	out.RelPath = relPath
 	// is_dir 是 INTEGER 0/1（列定义见 migrations.go 的 v4）。
 	out.IsDir = isDir != 0
+	// via_relay 同理（v11）：1 = 这条任务走过服务端兜底中继。
+	out.ViaRelay = viaRelay != 0
 	out.Error = nullString(errMsg)
 	out.Bitmap = transfer.NewChunkBitmapFromBytes(bitmap)
 	out.Bitmap.EnsureLen(out.TotalChunks)

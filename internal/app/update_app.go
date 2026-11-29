@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -1198,31 +1199,125 @@ func (a *UpdateApp) installerInfo() (path string, size int64, sum string, ok boo
 	if err != nil || st.IsDir() || st.Size() <= 0 {
 		return "", 0, "", false
 	}
-	// 摘要只在第一次要用时算一次并缓存：40 MB 约 100 ms，每次请求都算
-	// 在「十几台机器同时来问包」时是可见的卡顿。
+	return path, st.Size(), a.sumOf(path, st.Size()), true
+}
+
+// sumOf 返回安装包的 SHA-256（按 路径+大小 缓存）。
+//
+// 摘要只在第一次要用时算一次：40 MB 约 100 ms，每次请求都算在
+// 「十几台机器同时来问包 / 同时打开下载页」时是可见的卡顿。
+func (a *UpdateApp) sumOf(path string, size int64) string {
 	a.mu.Lock()
-	if a.cachedSum != "" && a.cachedSumPath == path && a.cachedSumSize == st.Size() {
-		sum = a.cachedSum
+	if a.cachedSum != "" && a.cachedSumPath == path && a.cachedSumSize == size {
+		sum := a.cachedSum
 		a.mu.Unlock()
-		return path, st.Size(), sum, true
+		return sum
 	}
 	a.mu.Unlock()
 
 	f, err := os.Open(path)
 	if err != nil {
-		return "", 0, "", false
+		return ""
 	}
 	defer f.Close()
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
-		return "", 0, "", false
+		return ""
 	}
-	sum = hex.EncodeToString(h.Sum(nil))
+	sum := hex.EncodeToString(h.Sum(nil))
 
 	a.mu.Lock()
-	a.cachedSum, a.cachedSumPath, a.cachedSumSize = sum, path, st.Size()
+	a.cachedSum, a.cachedSumPath, a.cachedSumSize = sum, path, size
 	a.mu.Unlock()
-	return path, st.Size(), sum, true
+	return sum
+}
+
+// InstallerPackage 是本机可供「局域网下载页 / 别人直接下载」的安装包快照。
+type InstallerPackage struct {
+	Path     string
+	Version  string
+	FileName string
+	Size     int64
+	SHA256   string
+}
+
+// LocalInstaller 返回本机可用于下载页分发的安装包。
+//
+// 优先返回与【当前运行版本】一致的那一份（它同时是局域网更新的分发源），
+// 没有时退到 updates/ 目录里版本最高的一个：典型场景是「刚手工升级过、
+// 旧包还留着」，把它给出去仍比让网页显示「没有包」有用得多。
+func (a *UpdateApp) LocalInstaller() (InstallerPackage, bool) {
+	if path, size, sum, ok := a.installerInfo(); ok {
+		return InstallerPackage{
+			Path:     path,
+			Version:  version.Version,
+			FileName: filepath.Base(path),
+			Size:     size,
+			SHA256:   sum,
+		}, true
+	}
+	if a.DataDir == "" {
+		return InstallerPackage{}, false
+	}
+	dir := filepath.Join(a.DataDir, "updates")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return InstallerPackage{}, false
+	}
+
+	best := InstallerPackage{}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		v, ok := parseInstallerName(e.Name())
+		if !ok {
+			continue
+		}
+		if best.Path != "" && version.Compare(v, best.Version) <= 0 {
+			continue
+		}
+		full := filepath.Join(dir, e.Name())
+		st, err := os.Stat(full)
+		if err != nil || st.IsDir() || st.Size() <= 0 {
+			continue
+		}
+		best = InstallerPackage{
+			Path:     full,
+			Version:  v,
+			FileName: e.Name(),
+			Size:     st.Size(),
+		}
+	}
+	if best.Path == "" {
+		return InstallerPackage{}, false
+	}
+	sum := a.sumOf(best.Path, best.Size)
+	if sum == "" {
+		return InstallerPackage{}, false
+	}
+	best.SHA256 = sum
+	return best, true
+}
+
+// parseInstallerName 从文件名反解版本号（UpdateInstallerName 的逆运算）。
+//
+// 只认本平台扩展名：updates/ 里可能残留历史上别的平台的包，把 .dmg
+// 发给 Windows 用户毫无意义，还不如当成「没有包」。
+func parseInstallerName(name string) (string, bool) {
+	prefix := "swarmlink-"
+	suffix := "-installer" + UpdateInstallExt()
+	if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, suffix) {
+		return "", false
+	}
+	v := strings.TrimSuffix(strings.TrimPrefix(name, prefix), suffix)
+	if v == "" {
+		return "", false
+	}
+	if _, err := version.Parse(v); err != nil {
+		return "", false
+	}
+	return v, true
 }
 
 func (a *UpdateApp) installerPathLocked(v string) string {

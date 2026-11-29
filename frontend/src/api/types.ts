@@ -100,6 +100,13 @@ export interface TransferJob {
   relPath?: string
   isDir?: boolean
   /**
+   * 这条任务走过服务端兜底中继（C-06）。
+   *
+   * 界面必须把它与直连区分开：经服务器转发会消耗服务器带宽、有限速，
+   * 用户有权知道这次传输不是点对点的。
+   */
+  viaRelay?: boolean
+  /**
    * 已确认的【分块数】，不是字节数（后端 Job.Completed ← Bitmap.CompletedCount）。
    * 展示已传字节请用 utils/format 的 transferredBytes：直接 fileSize(completed)
    * 会把 15MB 的文件显示成「30 B」。
@@ -180,6 +187,13 @@ export interface Share {
   /** 仅他人共享有意义：发布者此刻是否可达。 */
   online: boolean
   /**
+   * 清单来自服务端托管索引（owner 离线时仍可浏览目录，下载仍要对方在线）。
+   *
+   * 与 online 是两个维度：hosted && online 表示「清单来自服务端、对方恰好
+   * 可达」，此时下载可行；hosted && !online 才是「只能看不能下」。
+   */
+  hosted: boolean
+  /**
    * 「现在点下载会成功吗」——**由后端算好**。
    *
    * 它同时取决于 mine / online / 可见性。前端不要自己组合这三个字段：
@@ -199,6 +213,30 @@ export interface ShareItem {
   /** 空目录占位项（零字节，下载时只建目录）。 */
   isDir?: boolean
   mtime?: number
+  /**
+   * 内容已托管到服务端（共享方离线时别人也能下载）。
+   *
+   * 判据是索引里的 sha256：托管成功后回填，非空即已托管。
+   */
+  hosted?: boolean
+}
+
+/** 一次内容托管的结果。 */
+export interface HostingResult {
+  shareId: string
+  path: string
+  hash: string
+  size: number
+  /** 秒传：服务端已有这份内容，没有真正上传。 */
+  dedup: boolean
+}
+
+/** 内容托管的配额用量。 */
+export interface HostingUsage {
+  used: number
+  quota: number
+  refCount: number
+  blobCount: number
 }
 
 /** 一次共享下载的受理结果（进度走 transfer:* 事件）。 */
@@ -299,6 +337,14 @@ export interface SelfCheck {
   p1Detail: string
   p2Overlap: boolean
   p2Detail: string
+  /**
+   * P-3：服务端增强可达性与指纹。
+   *
+   * 与 P-1/P-2 不同，这一条失败【不影响】P2P 可用性 —— 只说明跨网段
+   * 与离线场景少了一条兜底路径。UI 应画成信息而不是警告。
+   */
+  p3OK: boolean
+  p3Detail: string
   seeds: SeedDetail[]
 }
 
@@ -362,7 +408,10 @@ export interface Settings {
   encryption: string
   /** 新消息 / 传输事件是否发声。 */
   notifySound: boolean
-  /** 点关闭按钮时把窗口收进托盘而不是退出。 */
+  /**
+   * 关闭按钮的唯一选项：勾选 = 直接收进托盘；不勾选（默认）= 每次关闭都问
+   * 「退出程序 / 最小化到托盘」。
+   */
   notifyMinimizeToTray: boolean
   /** 开机自启动。 */
   autoStart: boolean
@@ -373,6 +422,83 @@ export interface Settings {
   updateMode: string
   /** 弹框后多少小时无操作自动安装；**0 = 永不**。 */
   updateAutoInstallHours: number
+
+  /** 局域网客户端下载页开关（别人用浏览器打开就能取安装包）。 */
+  downloadPageEnabled: boolean
+  /** 下载页端口；被占用时后端会在相邻端口上自动回退。 */
+  downloadPagePort: number
+
+  /**
+   * 服务端增强（`[server]` 段）。
+   *
+   * 令牌不在设置里：它属于凭据，走 `SWARMLINK_SERVER_TOKEN` 环境变量，
+   * 既不回显也不写进 config.toml（便携模式会随盘带走）。
+   */
+  serverEnabled: boolean
+  serverAddr: string
+  /** 未配置地址时在网段内自动发现。 */
+  serverAutoDiscover: boolean
+  /** 显式发现地址（跨网段时用）。 */
+  serverDiscoverAddrs: string[]
+  /** 心跳与重报间隔（秒）。 */
+  serverIntervalSec: number
+  serverTLS: boolean
+  /**
+   * 固定的服务端指纹（C-10）：非空时只连这台服务端。
+   *
+   * 指纹是服务端公钥的指纹，也就是它的身份；固定它等于把「信任发现的
+   * 第一个服务端」变成「只认这一个」。
+   */
+  serverFingerprint: string
+}
+
+/** 服务端令牌的来源（不泄露内容本身）。 */
+export interface TokenState {
+  /** 系统凭据里存着一份（用户在设置页录入的）。 */
+  stored: boolean
+  /** 环境变量里有一份（部署者注入的）。 */
+  envSet: boolean
+}
+
+/** 服务端增强的接入状态（设置页「服务端」区块）。 */
+export interface ServerStatus {
+  /** `disabled` | `discovering` | `connected` | `rejected` */
+  state: string
+  /** 可直接展示的原因。 */
+  detail: string
+  addr: string
+  name: string
+  fingerprint: string
+  edition: string
+  /** false = 服务端没下发策略，下面的策略字段都是零值。 */
+  policyKnown: boolean
+
+  /** 单文件上限（字节），0 = 不限。 */
+  maxFileSize: number
+  /** 每用户内容托管配额（字节），0 = 不限。 */
+  contentQuotaBytes: number
+  /** 单条共享的条目上限。 */
+  infoItemLimit: number
+  /** 服务端消息保留天数。 */
+  messageRetentionDays: number
+  presenceIntervalSec: number
+  relayEnabled: boolean
+  requireTls: boolean
+  allowAnonymous: boolean
+
+  licenseEdition: string
+  licenseValid: boolean
+  licenseTrial: boolean
+  licenseExpiresAt: number
+}
+
+/** 内容托管的配额用量。 */
+export interface ServerQuota {
+  used: number
+  /** 0 = 不限。 */
+  quota: number
+  refCount: number
+  blobCount: number
 }
 
 /**
@@ -500,6 +626,27 @@ export interface UpdateState {
   logPath: string
 }
 
+/**
+ * 「局域网客户端下载页」的状态快照。
+ *
+ * `enabled` 与 `running` 必须分开：配置开着、端口却被别的程序占着时，
+ * 界面要能说出「开了但没起来」，而不是画一个看起来正常的地址。
+ */
+export interface DownloadPage {
+  enabled: boolean
+  running: boolean
+  port: number
+  /** 本机所有可访问地址（内网地址在前）；没有网卡时是回环地址。 */
+  urls: string[]
+  /** 当前可分发的安装包版本；空串 = 本机没有包。 */
+  version: string
+  fileName: string
+  size: number
+  sha256: string
+  /** 绑定失败的原因（通常是端口被占）。 */
+  error: string
+}
+
 /** 一个全局热键的注册现状。`error` 非空表示没绑上（通常是别的程序占着）。 */
 export interface GlobalShortcutState {
   id: string
@@ -553,6 +700,20 @@ export interface SwarmApi {
    */
   runSelfCheck(): Promise<SelfCheck>
 
+  // 服务端增强（C-08）
+  /** 当前接入状态与策略（只读内存，不等网络）。 */
+  serverStatus(): Promise<ServerStatus>
+  /** 内容托管配额用量（一次真实的服务端往返）。 */
+  serverUsage(): Promise<ServerQuota>
+
+  // 服务端令牌（C-10）
+  /** 把令牌保存到系统凭据（不进配置文件，也不回显）。 */
+  setServerToken(token: string): Promise<void>
+  /** 清除系统凭据里的令牌。 */
+  clearServerToken(): Promise<void>
+  /** 令牌来源（不泄露内容）。 */
+  serverTokenState(): Promise<TokenState>
+
   /**
    * 测试单颗种子：真实走 UDP 探测 + TCP 建链，最坏等 5 秒。
    *
@@ -591,6 +752,21 @@ export interface SwarmApi {
   snoozeUpdate(): Promise<UpdateState>
   /** 放弃本次更新（删除已下载的包）。 */
   cancelUpdate(): Promise<UpdateState>
+
+  // 局域网客户端下载页
+  /** 读取下载页状态（地址、端口、当前可下载的包）。 */
+  getDownloadPage(): Promise<DownloadPage>
+  /** 在本机默认浏览器打开下载页。 */
+  openDownloadPage(): Promise<void>
+
+  // 关闭询问
+  /**
+   * 回传用户在「关闭询问」里的选择。
+   *
+   * `tray` = 收进托盘；其余（含空串）一律按退出处理 —— 默认动作必须是
+   * 最保守的那个，不能被一个手滑的字符串变成「窗口消失了但进程还在」。
+   */
+  resolveClose(action: 'tray' | 'quit'): Promise<void>
 
   // 单聊
   sendMessage(peerId: string, text: string): Promise<Message>
@@ -795,6 +971,17 @@ export interface SwarmApi {
    * 返回的 batchId 会出现在随后相关任务的 transfer:* 事件里。
    */
   shareDownload(shareId: string, paths: string[]): Promise<ShareDownload>
+  /**
+   * 把本机共享里的一个文件托管到服务端（同步等待结果）。
+   *
+   * 大文件会等较久；失败原因（配额不足、未授权、索引过期）直接抛出，
+   * 界面必须原样展示 —— 「点了没反应」比失败更难排查。
+   */
+  shareHost(shareId: string, path: string): Promise<HostingResult>
+  /** 取消托管并释放服务端配额。 */
+  shareUnhost(shareId: string, path: string): Promise<void>
+  /** 查询内容托管的配额用量。 */
+  hostingUsage(): Promise<HostingUsage>
 
   // 截屏（本地单帧）
   /**
@@ -908,7 +1095,19 @@ export const EV = {
   /** 拖入窗口的文件路径（由桌面外壳转发，非领域事件）。 */
   fileDropped: 'file:dropped',
   /** 用户点击了系统通知（由桌面外壳转发，非领域事件）。 */
-  notifyActivated: 'notify:activated'
+  notifyActivated: 'notify:activated',
+  /** 系统用本应用打开了文件（载荷 { filename }，需启用文件关联后才会触发）。 */
+  openedWithFile: 'app:opened-with-file',
+  /** 系统用自定义 URL 协议唤起本应用（载荷 { url }，需启用 protocols 后才会触发）。 */
+  launchedWithUrl: 'app:launched-with-url',
+  /** 系统明暗主题变化（载荷 { dark }，来自 Wails 的 ThemeChanged）。 */
+  systemTheme: 'app:system-theme',
+  /**
+   * 用户点了关闭按钮，需要问一句「退出还是收进托盘」。
+   *
+   * 由外壳发出（它才知道窗口何时要关），前端弹框、用户选完再回传。
+   */
+  closeRequested: 'app:close-requested'
 } as const
 
 /** `file:dropped` 的载荷。 */
@@ -916,6 +1115,18 @@ export interface FilesDroppedEvent {
   paths: string[]
   /** 命中的 data-file-drop-target 属性值。 */
   target: string
+}
+
+/** `app:close-requested` 的载荷。 */
+export interface CloseRequestEvent {
+  /** 等待上限（毫秒）。到点没人选，后端会按「退出」处理。 */
+  timeoutMs: number
+}
+
+/** `app:system-theme` 的载荷。 */
+export interface SystemThemeEvent {
+  /** true = 系统当前是深色。 */
+  dark: boolean
 }
 
 /** `notify:activated` 的载荷。 */

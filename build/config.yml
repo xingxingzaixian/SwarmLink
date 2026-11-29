@@ -1,6 +1,9 @@
 # This file contains the configuration for this project.
-# When you update `info` or `fileAssociations`, run `wails3 task common:update:build-assets` to update the assets.
+# When you update `info`, `fileAssociations` or `protocols`, run
+# `wails3 task common:update:build-assets` to update the assets.
 # Note that this will overwrite any changes you have made to the assets.
+# 本项目在 build/ 下有自定义资源（appicon.png → darwin/icons.icns 图标链路等），
+# 执行前请先备份并逐项核对生成结果。
 version: '3'
 
 # This information is used to generate the build assets.
@@ -69,12 +72,22 @@ dev_mode:
       type: primary
 
 # File Associations
-# More information at: https://v3.wails.io/noit/done/yet
+# 文档：https://wails.io/guides/file-associations/
+# （上游模板里那句 https://v3.wails.io/noit/done/yet 是占位链接，不是「尚未实现」；
+#  v3.1.0 的 examples/file-association 已经是可运行的官方示例。）
+#
+# 本项目【不启用】：蜂群分发的是任意格式的文件，没有自己的文档格式，
+# 抢占任何扩展名都会覆盖用户已关联的默认程序。将来若确有专属格式，三步：
+#   1. 在下面登记扩展名；
+#   2. 在 main_wails.go 的 application.Options 里同步
+#      FileAssociations: []string{".扩展名"}（带点，与 ext 对应）；
+#   3. 跑一次 wails3 task common:update:build-assets（先备份 build/ 自定义资源）。
+# 事件侧已接好：系统打开文件会走 EventOpenedWithFile 送到前端。
 fileAssociations:
 #  - ext: wails
 #    name: Wails
 #    description: Wails Application File
-#    iconName: wailsFileIcon
+#    iconName: icon
 #    role: Editor
 #  - ext: jpg
 #    name: JPEG
@@ -82,6 +95,17 @@ fileAssociations:
 #    iconName: jpegFileIcon
 #    role: Editor
 #    mimeType: image/jpeg  # (optional)
+
+# Custom URL Protocols
+# 文档：https://wails.io/guides/distribution/custom-protocols/
+#
+# 同样【暂不启用】：目前没有 deep link 入口，也还没定义 swarmlink:// 的
+# URL 语义（打开哪个会话 / 加入哪个群组）。启用时取消下面注释，并在打包前
+# 跑一次 common:update:build-assets；事件侧已由
+# ApplicationLaunchedWithUrl → EventLaunchedWithUrl 接好。
+# protocols:
+#   - scheme: swarmlink
+#     description: SwarmLink Application Custom Protocol
 
 # Other data
 other:

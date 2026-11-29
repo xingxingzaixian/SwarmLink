@@ -534,12 +534,14 @@ func TestTickIsNoopWithoutFlash(t *testing.T) {
 	}
 }
 
-// 关闭请求：开关关闭 → 放行退出
-func TestCloseAllowsQuitWhenDisabled(t *testing.T) {
+// 关闭请求：没勾「关闭时最小化到托盘」→ 每次都问一句。
+//
+// 这是默认状态。询问不是第三个开关，就是「没勾这个选项」本身的行为。
+func TestCloseAsksWhenNotMinimizing(t *testing.T) {
 	env, set := NotifyEnv{TrayOK: true}, NotifySettings{MinimizeToTray: false}
 	n, _ := newNotifyFixture(t, &env, &set)
-	if !has(n.OnWindowClose(), ActAllowQuit) {
-		t.Fatal("开关关闭时必须放行退出")
+	if !has(n.OnWindowClose(), ActAskClose) {
+		t.Fatal("未勾选「关闭时最小化到托盘」时应当询问，而不是直接退出")
 	}
 }
 
@@ -559,6 +561,16 @@ func TestCloseFallsBackToQuitWhenTrayUnavailable(t *testing.T) {
 	n, _ := newNotifyFixture(t, &env, &set)
 	if !has(n.OnWindowClose(), ActAllowQuit) {
 		t.Fatal("托盘不可用时必须放行退出，不能让用户关不掉应用")
+	}
+}
+
+// 托盘不可用时不询问：没有托盘图标，「最小化」等于把窗口弄丢，
+// 那就只剩退出一个合理答案，多问一步毫无意义。
+func TestCloseDoesNotAskWithoutTray(t *testing.T) {
+	env, set := NotifyEnv{TrayOK: false}, NotifySettings{MinimizeToTray: false}
+	n, _ := newNotifyFixture(t, &env, &set)
+	if acts := n.OnWindowClose(); !has(acts, ActAllowQuit) {
+		t.Fatalf("没有托盘时应直接放行退出，实际 %v", kinds(acts))
 	}
 }
 

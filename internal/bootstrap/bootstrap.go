@@ -10,15 +10,19 @@ package bootstrap
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
 	"github.com/swarmlink/swarmlink/internal/adapters/config"
+	"github.com/swarmlink/swarmlink/internal/adapters/downloadsite"
 	"github.com/swarmlink/swarmlink/internal/adapters/filesink"
 	"github.com/swarmlink/swarmlink/internal/adapters/keystore"
+	"github.com/swarmlink/swarmlink/internal/adapters/net/swc"
 	"github.com/swarmlink/swarmlink/internal/adapters/net/tcp"
 	"github.com/swarmlink/swarmlink/internal/adapters/net/udp"
 	"github.com/swarmlink/swarmlink/internal/adapters/selfupdate"
@@ -49,6 +53,12 @@ type Options struct {
 	// ExtraSeeds 是命令行/UI 额外追加的种子。
 	ExtraSeeds []peer.SeedAddr
 	Level      slog.Level
+	// LogWriter 是额外的日志落点（通常是一个已打开的日志文件）。
+	//
+	// 为什么由外层传进来而不是这里自己开：GUI 入口已经为「启动失败弹窗」
+	// 与「关于」页准备好同一个日志文件句柄，日志只有一份时用户才不用猜
+	// 「到底是哪个文件」。nil = 只写 stderr（CLI 模式有控制台，够用）。
+	LogWriter io.Writer
 }
 
 // Node 是一个装配完成、已经跑起来的节点。
@@ -72,15 +82,28 @@ type Node struct {
 	Deliveries ports.GroupDeliveryRepo
 	PeerDir    ports.PeerDirectory
 	Shares     ports.ShareRepo
+	// Cursors 是服务端离线消息的同步游标（C-01）。
+	Cursors ports.ServerCursorStore
 
 	PeerApp     *app.PeerApp
 	ChatApp     *app.ChatApp
 	GroupApp    *app.GroupApp
 	TransferApp *app.TransferApp
 	ShareApp    *app.ShareApp
+	HostingApp  *app.HostingApp
 	DiscApp     *app.DiscoveryApp
 	UpdateApp   *app.UpdateApp
+	PresenceApp *app.PresenceApp
+	// ServerApp 持有服务端策略与接入状态（C-07/C-08）。
+	ServerApp *app.ServerApp
+	// RelayApp 管理服务端兜底中继（C-06）。
+	RelayApp *app.RelayApp
+	// Credentials 是凭据存储（服务端令牌，C-10）。
+	Credentials ports.CredentialStore
 	Router      *app.Router
+	// DownloadPage 是「局域网客户端下载页」：别人用浏览器打开就能下载安装包。
+	// 它是附加能力，起不来（端口被占）不影响客户端本身。
+	DownloadPage *downloadsite.Server
 
 	TCPPort    int
 	UDPPort    int
@@ -136,7 +159,7 @@ func Start(ctx context.Context, opts Options) (*Node, error) {
 		return nil, err
 	}
 	kp := res.KeyPair
-	lg := newLogger(opts.Level, kp.NodeID().String())
+	lg := newLogger(opts.Level, kp.NodeID().String(), opts.LogWriter)
 	// vaultDir == "" 有四种原因（便携 / 与数据目录重合 / 平台无机器级位置 / env 被设成数据目录），
 	// 其中最后一种最容易被踩，而排查「换了数据目录身份为什么没恢复」时它几乎不留线索。
 	if vaultDir == "" && strings.TrimSpace(os.Getenv(config.EnvVaultDir)) != "" {
@@ -157,7 +180,7 @@ func Start(ctx context.Context, opts Options) (*Node, error) {
 	// ---------------------------------------------------------------- 存储
 	if opts.UseMem {
 		m := mem.NewMessages(clk)
-		n.Messages, n.Transfers = m, m
+		n.Messages, n.Transfers, n.Cursors = m, m, m
 		n.Groups = mem.NewGroups()
 		n.Deliveries = mem.NewGroupDeliveries()
 		n.PeerDir = mem.NewPeers(clk)
@@ -172,7 +195,8 @@ func Start(ctx context.Context, opts Options) (*Node, error) {
 			return nil, err
 		}
 		n.closers = append(n.closers, func() { _ = db.Close() })
-		n.Messages = sqlite.NewMessages(db)
+		msgs := sqlite.NewMessages(db)
+		n.Messages, n.Cursors = msgs, msgs
 		n.Transfers = sqlite.NewTransfers(db)
 		n.Groups = sqlite.NewGroups(db)
 		n.Deliveries = sqlite.NewGroupDeliveries(db)
@@ -298,6 +322,19 @@ func Start(ctx context.Context, opts Options) (*Node, error) {
 	n.ShareApp.SelfName = func() string { return cfg.General.DisplayName }
 	// 发布/取消后立刻广播一次：广播周期是 45 秒，等下一轮用户会以为没生效。
 	n.ShareApp.Announce = bc.AnnounceNow
+	// 内容托管（C-03/C-04）：托管入口与「共享方离线时的回源下载」。
+	// 与 ChatApp/ShareApp 共用同一个服务端客户端实例（一条连接、一个身份）。
+	n.HostingApp = app.NewHostingApp(n.ShareApp, clk, bus, lg)
+
+	// 服务端策略与接入状态（C-07/C-08）。
+	//
+	// 必须先于 PresenceApp 构造：后者把状态直接写进它，而策略的消费者
+	// （传输 / 共享 / 托管）在这里就拿到查询入口 —— 都是闭包，
+	// 策略晚到也能读到最新值，不需要重新装配。
+	n.ServerApp = app.NewServerApp(clk, bus, lg)
+	n.TransferApp.ServerPolicy = n.ServerApp.PolicySource()
+	n.ShareApp.ServerPolicy = n.ServerApp.PolicySource()
+	n.HostingApp.ServerPolicy = n.ServerApp.PolicySource()
 	// 广播携带本机共享摘要（旧版本客户端会忽略它，见 peer.Announcement.Shares）。
 	bc.SetSharesFunc(n.ShareApp.Summaries)
 	n.ShareApp.Start(ctx)
@@ -363,6 +400,131 @@ func Start(ctx context.Context, opts Options) (*Node, error) {
 
 	// 更新的后台循环：结算「上次是不是装成功了」，然后按 60s / 10min 节奏检查。
 	n.UpdateApp.Start(ctx)
+
+	// 局域网客户端下载页：新机器/重装的同事用浏览器打开一个地址就能取安装包，
+	// 不必先有客户端、也不必用 U 盘拷。
+	//
+	// 起不来（端口被占）只记一条提示、不终止启动：它是附加能力，
+	// 客户端本身的聊天与传输与它无关。
+	n.DownloadPage = downloadsite.New(downloadsite.Options{
+		Enabled:     cfg.DownloadPage.Enabled,
+		Port:        cfg.DownloadPage.Port,
+		Fallback:    cfg.Network.PortFallbackRange,
+		DisplayName: func() string { return cfg.General.DisplayName },
+		// 每次访问现取：安装包可能在运行期被推进来（局域网更新）或被清掉。
+		Installer: func() (downloadsite.Installer, bool) {
+			pkg, ok := n.UpdateApp.LocalInstaller()
+			if !ok {
+				return downloadsite.Installer{}, false
+			}
+			return downloadsite.Installer{
+				Path:     pkg.Path,
+				Version:  pkg.Version,
+				FileName: pkg.FileName,
+				Size:     pkg.Size,
+				SHA256:   pkg.SHA256,
+			}, true
+		},
+		Log: lg,
+	})
+	if err := n.DownloadPage.Start(ctx); err != nil {
+		n.Notices = append(n.Notices, err.Error())
+	}
+	n.closers = append(n.closers, n.DownloadPage.Stop)
+
+	// 服务端增强版：自动发现 + 上报（FR-C-01/02）+ 离线消息（C-01）。
+	//
+	// 与 P2P 完全并行：内网没有服务端是常态，这里任何失败都只写日志，
+	// 绝不让 Start 失败（产品底线：增强不可用不影响基础能力）。
+	//
+	// 同一个 Client 实例既做上报也做离线消息：两者必须共用一条 TCP 连接，
+	// 否则同一条消息会有两条会话、两套游标，服务端也会看到两个「同一身份」。
+	srv := swc.New()
+	srv.Log = lg
+	srv.Cursors = n.Cursors
+	srv.Handler = n.ChatApp.HandleServerMessage
+	// 策略与授权（C-07）：三处下发（HELLO_ACK / AUTH_ACK / SYNC_RESP）都进这里。
+	srv.OnInfo = n.ServerApp.OnServerInfo
+	n.ChatApp.SetServer(srv)
+	// 群广播（C-05）：同一回调按 group_id 转交给 GroupApp 落库。
+	n.ChatApp.SetGroupServer(n.GroupApp.HandleServerMessage)
+	// Groups 用回调而不是快照：订阅跟着连接走，重连后必须按最新的群列表
+	// 重新订阅，否则「跨网段实时」会退化回 30s 一次的 SYNC 轮询。
+	srv.Groups = func() []string {
+		list := n.GroupApp.List()
+		ids := make([]string, 0, len(list))
+		for _, g := range list {
+			if g.IsDissolved() {
+				continue
+			}
+			ids = append(ids, g.ID)
+		}
+		return ids
+	}
+	n.GroupApp.SetRelay(srv)
+
+	// 兜底中继（C-06）与服务端目录（C-09）。
+	//
+	// 中继必须在 Router 之后建（Router 已在上一步建好）：它把收到的中继数据
+	// 解回传输帧，再交给同一个 Router 分发 —— 位图、重试、落盘校验全部复用。
+	n.RelayApp = app.NewRelayApp(kp.NodeID(), srv, n.Router, n.ServerApp.PolicySource(), bus, lg)
+	n.TransferApp.Relay = n.RelayApp
+	srv.OnRelay = n.RelayApp.HandleRelay
+	// 服务端目录只是发现的补充：合并进本地目录，来源标成 gossip
+	//（不计入「同网段邻居」—— 那只认广播/组播这类本地链路证据）。
+	srv.OnPeers = func(peers []ports.ServerPeer) {
+		if written := n.DiscApp.MergeServerPeers(peers); written > 0 && lg != nil {
+			lg.Debug("已合并服务端目录", "count", written)
+		}
+	}
+	n.RelayApp.Start(ctx)
+	// 共享索引托管（C-02）：同一条连接、同一个身份。
+	// ShareApp.Start 已经先启动过拉取循环（那时还没有托管通道），
+	// 循环内每次都会重新判断，所以注入顺序不影响最终生效。
+	n.ShareApp.SetServer(srv)
+	// 内容托管（C-03/C-04）：上传与回源下载走同一条连接。
+	n.ShareApp.SetBlobHost(srv)
+	n.HostingApp.SetBlobHost(srv)
+	n.PresenceApp = app.NewPresenceApp(kp.NodeID(), srv, clk, lg)
+	// 凭据存储（C-10）：服务端令牌存在系统凭据里，不进 config.toml。
+	n.Credentials = keystore.NewStore(dir)
+	// 令牌的取值顺序：系统凭据（用户在设置页录入）→ 环境变量 → 配置文件。
+	// 前者优先，因为它是用户【刚刚】在界面上填的那一份。
+	n.PresenceApp.Token = func() string {
+		if b, err := n.Credentials.Get(ports.CredentialServerToken); err == nil && len(b) > 0 {
+			return string(b)
+		}
+		return cfg.ServerToken()
+	}
+	// 固定指纹（C-10）：非空时只接受这个指纹的服务端。
+	srv.ExpectFingerprint = func() string { return cfg.Server.Fingerprint }
+	n.PresenceApp.Info = func() ports.PresenceInfo {
+		// 昵称走回调：用户改名后下一次上报立即生效。
+		return ports.PresenceInfo{
+			ClientID: kp.NodeID().String(),
+			Nickname: cfg.General.DisplayName,
+			Version:  version.Version,
+			OS:       runtime.GOOS + "/" + runtime.GOARCH,
+			// group_msg 是 M4 新增能力：声明了它，服务端才知道这群客户端
+			// 能处理 GROUP_MSG / 离线补齐里的群消息。
+			Caps: []string{"offline_msg", "share_index", "group_msg"},
+		}
+	}
+	// 接入状态写进 ServerApp（设置页与自检的展示来源），
+	// 策略里的心跳间隔回灌给接入循环（服务端策略优先于本地配置）。
+	n.PresenceApp.Sink = n.ServerApp
+	n.ServerApp.SetPolicyHook(n.PresenceApp.SetPolicy)
+
+	n.PresenceApp.Apply(app.PresenceConfig{
+		Enabled:       cfg.Server.Enabled,
+		Addr:          cfg.Server.Addr,
+		AutoDiscover:  cfg.Server.AutoDiscover,
+		DiscoverAddrs: cfg.Server.DiscoverAddrs,
+		Token:         cfg.ServerToken(),
+		Interval:      cfg.Server.Interval.Std(),
+		TLS:           cfg.Server.TLS,
+	})
+	n.PresenceApp.Start(ctx)
 
 	// 后台维护：目录 TTL、outbox 重发、空闲连接回收。
 	// 不用真实定时器驱动领域逻辑，而是让 App 暴露 Sweep() 由这里统一节拍。
@@ -487,7 +649,22 @@ func formatSeedErrs(errs []error) []string {
 	return out
 }
 
-func newLogger(level slog.Level, nodeID string) *slog.Logger {
-	h := slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})
+// newLogger 构造日志器：同时写 stderr 与落盘日志文件。
+//
+// 为什么必须落盘：GUI 模式下 stderr 没有任何去处（windowsgui 产物没有控制台），
+// 于是「客户端连不上服务端」这类问题对用户就只剩一个空状态 —— 既看不到原因，
+// 也没法把日志发出来。日志文件是这类问题唯一的证据。
+//
+// 文件由外层打开并通过 Options.LogWriter 传进来（GUI 的 main 已经有那份句柄，
+// 它同时被标准库 log 与「关于」页展示的日志路径使用）。这里不再自己开文件：
+// 两个文件会让用户困惑「到底是哪一个」，而排查时这种歧义最费时间。
+//
+// 写文件失败不影响启动：降级成只写 stderr 即可。
+func newLogger(level slog.Level, nodeID string, extra io.Writer) *slog.Logger {
+	writers := []io.Writer{os.Stderr}
+	if extra != nil {
+		writers = append(writers, extra)
+	}
+	h := slog.NewTextHandler(io.MultiWriter(writers...), &slog.HandlerOptions{Level: level})
 	return slog.New(h).With("node_id", nodeID)
 }

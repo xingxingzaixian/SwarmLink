@@ -25,6 +25,12 @@ type SelfCheckResult struct {
 	// P2Overlap 为真表示学到的条目与本机处于同一地址段，地址段可能重叠。
 	P2Overlap bool
 	P2Detail  string
+	// P3 是「服务端增强可达性 / 指纹」检查（C-08）。
+	//
+	// 它不影响 P1/P2 的结论：没有服务端时 P2P 仍然工作，只是跨网段
+	// 与离线场景少了一条兜底路径。
+	P3OK     bool
+	P3Detail string
 }
 
 // SelfCheckInput 是自检所需输入，全部由组合根注入。
@@ -32,6 +38,8 @@ type SelfCheckInput struct {
 	Discovery  *DiscoveryApp
 	Peers      ports.PeerDirectory
 	SelfSubnet string
+	// Server 是服务端接入状态（可为 nil：未接入增强服务端）。
+	Server *ServerApp
 }
 
 // SelfCheck 执行 P-1 / P-2 自检。
@@ -40,12 +48,22 @@ type SelfCheckInput struct {
 //   - P-1：任意两网段的种子 IP 之间可 TCP 直连（三层路由可达，非 NAT 隔离）
 //   - P-2：各网段使用不重叠的地址段（不得都是 192.168.1.0/24）
 func SelfCheck(ctx context.Context, in SelfCheckInput) SelfCheckResult {
+	res := SelfCheckResult{}
+	// P-3 与种子无关，先算：没有种子时仍要告诉用户「服务端这条路通不通」。
+	res.P3OK, res.P3Detail = checkServerStatus(in.Server)
+
+	if in.Discovery == nil {
+		res.P1Detail = "自检不可用：发现服务未启动"
+		return res
+	}
 	seeds := in.Discovery.SeedSnapshot()
 	if len(seeds) == 0 {
-		return SelfCheckResult{P1Detail: "未配置种子，跳过（单网段部署无需自检）"}
+		res.P1Detail = "未配置种子，跳过（单网段部署无需自检）"
+		return res
 	}
 
-	res := SelfCheckResult{Performed: true, SeedCount: len(seeds)}
+	res.Performed = true
+	res.SeedCount = len(seeds)
 
 	in.Discovery.RefreshSeeds(ctx)
 
@@ -70,6 +88,67 @@ func SelfCheck(ctx context.Context, in SelfCheckInput) SelfCheckResult {
 
 	res.P2Overlap, res.P2Detail = checkOverlap(learned, in.SelfSubnet)
 	return res
+}
+
+// checkServerStatus 生成 P-3 的结论（服务端可达性与指纹）。
+//
+// 「未连接」不算故障：这是增强能力，P2P 仍是默认路径。因此 detail 用
+// 陈述句而不是错误文案，前端也应把它画成信息而不是警告。
+func checkServerStatus(s *ServerApp) (bool, string) {
+	if s == nil {
+		return false, "未接入服务端状态"
+	}
+	st := s.Status()
+	switch st.State {
+	case ports.ServerStateConnected:
+		name := st.Name
+		if name == "" {
+			name = st.Addr
+		}
+		detail := "已连接 " + name
+		if st.Fingerprint != "" {
+			detail += "（指纹 " + shortFingerprint(st.Fingerprint) + "）"
+		}
+		if st.PolicyKnown {
+			detail += "；单文件上限 " + limitText(st.Policy.MaxFileSize)
+			if st.Policy.ContentQuotaBytes > 0 {
+				detail += "，托管配额 " + formatBytes(st.Policy.ContentQuotaBytes)
+			}
+		}
+		if st.License.Edition != "" {
+			detail += "；" + st.License.Edition
+			if !st.License.Valid {
+				detail += "（授权无效，功能受限）"
+			}
+		}
+		return true, detail
+	case ports.ServerStateRejected:
+		return false, "服务端拒绝接入：" + st.Detail
+	case ports.ServerStateDisabled:
+		return false, "服务端增强已关闭"
+	default:
+		if st.Detail == "" {
+			return false, "正在发现服务端"
+		}
+		return false, st.Detail
+	}
+}
+
+// shortFingerprint 只显示指纹前 16 位：自检结果是一行文本，
+// 完整指纹太长；需要核对时设置页有完整值。
+func shortFingerprint(fp string) string {
+	if len(fp) <= 16 {
+		return fp
+	}
+	return fp[:16] + "…"
+}
+
+// limitText 把「0 = 不限」翻译成人话（直接写 0 B 会让人以为被禁用了）。
+func limitText(n int64) string {
+	if n <= 0 {
+		return "不限"
+	}
+	return formatBytes(n)
 }
 
 // seedSourced 返回目录里由种子学到的条目（SourceSeed）。

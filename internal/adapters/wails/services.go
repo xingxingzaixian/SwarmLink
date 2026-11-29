@@ -61,7 +61,16 @@ type Deps struct {
 	Peers     *app.PeerApp
 	Discovery *app.DiscoveryApp
 	Share     *app.ShareApp
+	Hosting   *app.HostingApp
 	Update    *app.UpdateApp
+	// Presence 是服务端接入循环：设置页改完服务端配置后靠它热生效。
+	Presence *app.PresenceApp
+	// Server 是服务端策略与接入状态（设置页展示 + 自检 P-3）。
+	Server *app.ServerApp
+	// Credentials 是凭据存储（服务端令牌，C-10）。nil = 未接入。
+	//
+	// 走接口而不是 import keystore：红线 R2 规定适配器之间禁止互引。
+	Credentials ports.CredentialStore
 
 	PeerDir      ports.PeerDirectory
 	TransferRepo ports.TransferRepo
@@ -81,6 +90,21 @@ type Deps struct {
 	//
 	// 交互式截图要铺一层全屏窗口在每块显示器上，选区与标注都在那层窗口里做。
 	Overlay OverlayHost
+
+	// DownloadPage 返回「局域网客户端下载页」的状态快照。
+	//
+	// 走函数而不是直接依赖 downloadsite 适配器：红线 R2 禁止适配器互引，
+	// 由组合根把 server.Status() 翻译成 DTO。
+	DownloadPage func() DownloadPageDTO
+	// ApplyDownloadPage 让下载页按新的开关/端口重新绑定（设置页保存后热生效）。
+	ApplyDownloadPage func(enabled bool, port int) error
+	// OpenDownloadPage 用系统浏览器打开下载页（保存后立即确认效果）。
+	OpenDownloadPage func() error
+
+	// ResolveClose 结算一次「关闭询问」：tray = 收进托盘，quit = 退出程序。
+	//
+	// 由组合根注入：只有它持有窗口与退出流程，本包只管把前端的结论送过去。
+	ResolveClose func(action string) error
 
 	// SetActiveConv 由组合根注入：前端上报「用户正在看哪个会话」，
 	// 提示决策据此区分「正看着这个会话（不打扰）」与「别的会话来消息（要提示）」。
@@ -107,6 +131,8 @@ type ServiceSet struct {
 	Appearance *AppearanceService
 	Screenshot *ScreenshotService
 	Shortcut   *ShortcutService
+	Server     *ServerService
+	Download   *DownloadPageService
 }
 
 // NewServices 构造服务集合。
@@ -124,6 +150,8 @@ func NewServices(d Deps) *ServiceSet {
 		Appearance: NewAppearanceService(d),
 		Screenshot: &ScreenshotService{d: d},
 		Shortcut:   &ShortcutService{d: d},
+		Server:     &ServerService{d: d},
+		Download:   &DownloadPageService{d: d},
 	}
 }
 
@@ -181,6 +209,17 @@ func (s *SettingsService) Get() SettingsDTO {
 		UpdateEnabled:          c.Update.LANEnabled,
 		UpdateMode:             c.Update.Mode,
 		UpdateAutoInstallHours: int(c.Update.AutoInstallAfter.Std() / time.Hour),
+
+		DownloadPageEnabled: c.DownloadPage.Enabled,
+		DownloadPagePort:    c.DownloadPage.Port,
+
+		ServerEnabled:       c.Server.Enabled,
+		ServerAddr:          c.Server.Addr,
+		ServerAutoDiscover:  c.Server.AutoDiscover,
+		ServerDiscoverAddrs: append([]string(nil), c.Server.DiscoverAddrs...),
+		ServerIntervalSec:   int(c.Server.Interval.Std() / time.Second),
+		ServerTLS:           c.Server.TLS,
+		ServerFingerprint:   c.Server.Fingerprint,
 	}
 }
 
@@ -233,6 +272,27 @@ func (s *SettingsService) Save(in SettingsDTO) ([]string, error) {
 		c.Update.Mode = in.UpdateMode
 	}
 
+	// 局域网下载页：开关无条件赋值（bool 没有「未填」），端口只在数字合法时覆盖。
+	c.DownloadPage.Enabled = in.DownloadPageEnabled
+	if in.DownloadPagePort > 0 && in.DownloadPagePort <= 65535 {
+		c.DownloadPage.Port = in.DownloadPagePort
+	}
+
+	// 服务端增强：整段【无条件】覆盖（bool 没有「未填」这一说）。
+	// Token 不在这里：它是凭据，走 SWARMLINK_SERVER_TOKEN，不落 TOML 也不回显。
+	c.Server.Enabled = in.ServerEnabled
+	c.Server.Addr = strings.TrimSpace(in.ServerAddr)
+	c.Server.AutoDiscover = in.ServerAutoDiscover
+	c.Server.TLS = in.ServerTLS
+	// 固定指纹（C-10）：空串 = 不固定（接受任何通过签名校验的服务端）。
+	c.Server.Fingerprint = strings.TrimSpace(in.ServerFingerprint)
+	if in.ServerIntervalSec > 0 {
+		c.Server.Interval = config.Duration(time.Duration(in.ServerIntervalSec) * time.Second)
+	}
+	if addrs := trimNonEmpty(in.ServerDiscoverAddrs); len(addrs) > 0 {
+		c.Server.DiscoverAddrs = addrs
+	}
+
 	// 种子格式必须在【落盘之前】校验。
 	//
 	// 以前非法条目会被 config.SeedAddrs 静默跳过：用户在设置页看着自己填的
@@ -266,6 +326,16 @@ func (s *SettingsService) Save(in SettingsDTO) ([]string, error) {
 		s.d.Update.OnSettingsChanged()
 	}
 
+	// 下载页同样热生效：重新绑定一个监听是毫秒级动作，没理由让用户重启。
+	//
+	// 绑定失败必须把错误回给前端：那说明端口被别的程序占着，而用户此刻
+	// 正看着这一项 —— 静默成功会让他把一个打不开的地址发给同事。
+	if s.d.ApplyDownloadPage != nil {
+		if err := s.d.ApplyDownloadPage(c.DownloadPage.Enabled, c.DownloadPage.Port); err != nil {
+			return nil, err
+		}
+	}
+
 	// 种子清单/刷新参数同样热生效（D-15）。
 	//
 	// 种子 Registry 是在 bootstrap 里构造的，但 ApplySeeds 会就地 Replace
@@ -273,6 +343,22 @@ func (s *SettingsService) Save(in SettingsDTO) ([]string, error) {
 	if s.d.Discovery != nil {
 		s.d.Discovery.ApplySeeds(addrs, c.Discovery.Seeds.SeedsPerRefresh,
 			c.Discovery.Seeds.RefreshInterval.Std())
+	}
+
+	// 服务端增强同样热生效：关掉开关必须【立刻】停止上报，
+	// 改地址/开关后也不该让用户重启一次才看到连上或断开。
+	//
+	// 与 bootstrap 的映射保持一致（那里是启动时的第一份配置）。
+	if s.d.Presence != nil {
+		s.d.Presence.Apply(app.PresenceConfig{
+			Enabled:       c.Server.Enabled,
+			Addr:          c.Server.Addr,
+			AutoDiscover:  c.Server.AutoDiscover,
+			DiscoverAddrs: c.Server.DiscoverAddrs,
+			Token:         c.ServerToken(),
+			Interval:      c.Server.Interval.Std(),
+			TLS:           c.Server.TLS,
+		})
 	}
 
 	// 端口/网卡类改动无法热生效
@@ -290,6 +376,17 @@ func (s *SettingsService) Save(in SettingsDTO) ([]string, error) {
 		restart = append(restart, "max_active_conns")
 	}
 	return restart, nil
+}
+
+// trimNonEmpty 去掉空行与首尾空格（设置页的地址清单允许空行）。
+func trimNonEmpty(in []string) []string {
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		if v := strings.TrimSpace(raw); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 // syncAutostart 同步自动启动设置到系统（不修改配置文件）
@@ -319,10 +416,6 @@ func (s *SettingsService) ListInterfaces() []string {
 // 它会真的发起一轮种子探测与目录拉取，因此最坏要等 3 秒 —— 这是刻意的：
 // 「发现不到人」的根因九成在这两条前提上，一次真实探测比任何静态提示都有用。
 func (s *SettingsService) RunSelfCheck() SelfCheckDTO {
-	if s.d.Discovery == nil {
-		return SelfCheckDTO{P1Detail: "自检不可用：发现服务未启动"}
-	}
-
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -330,6 +423,7 @@ func (s *SettingsService) RunSelfCheck() SelfCheckDTO {
 		Discovery:  s.d.Discovery,
 		Peers:      s.d.PeerDir,
 		SelfSubnet: s.d.Self.Subnet,
+		Server:     s.d.Server,
 	})
 
 	out := SelfCheckDTO{
@@ -340,6 +434,8 @@ func (s *SettingsService) RunSelfCheck() SelfCheckDTO {
 		P1Detail:  r.P1Detail,
 		P2Overlap: r.P2Overlap,
 		P2Detail:  r.P2Detail,
+		P3OK:      r.P3OK,
+		P3Detail:  r.P3Detail,
 	}
 	if s.d.SeedSnapshot != nil {
 		out.Seeds = s.d.SeedSnapshot()
@@ -1375,6 +1471,17 @@ func (s *NotifyService) SetActiveConversation(convID string) error {
 	return nil
 }
 
+// ResolveClose 结算一次「关闭询问」（前端选择退出或最小化后调用）。
+//
+// 未注入（单测 / 没在询问）时静默返回 nil：前端可能因为超时与用户点击
+// 撞车而多调一次，这种重复不该变成用户眼前的报错。
+func (s *NotifyService) ResolveClose(action string) error {
+	if s.d.ResolveClose == nil {
+		return nil
+	}
+	return s.d.ResolveClose(action)
+}
+
 // ---------------------------------------------------------------------------
 // ShareService
 // ---------------------------------------------------------------------------
@@ -1400,12 +1507,24 @@ func (s *ShareService) List() ([]ShareDTO, error) {
 
 	out := make([]ShareDTO, 0, len(mine)+len(remote))
 	for _, m := range mine {
-		out = append(out, ToShareDTO(m))
+		out = append(out, s.shareDTO(m))
 	}
 	for _, r := range remote {
 		out = append(out, ToRemoteShareDTO(r))
 	}
 	return out, nil
+}
+
+// shareDTO 转换本机共享，并补上「是否已托管到服务端」。
+//
+// 托管状态只在 ShareApp 里，不塞进 ToShareDTO：那个函数是纯转换，
+// 不持有 App 引用；一旦让它去查状态，它就不再是「转换」了。
+func (s *ShareService) shareDTO(sh share.Share) ShareDTO {
+	dto := ToShareDTO(sh)
+	if s.d.Share != nil {
+		dto.Hosted = s.d.Share.IsHosted(sh.ID)
+	}
+	return dto
 }
 
 // Publish 发布一条共享。
@@ -1431,7 +1550,7 @@ func (s *ShareService) Publish(rootPath, name, visType string, allowed []string)
 	if err != nil {
 		return ShareDTO{}, err
 	}
-	return ToShareDTO(sh), nil
+	return s.shareDTO(sh), nil
 }
 
 // Unpublish 取消一条本机发布的共享。
@@ -1443,6 +1562,52 @@ func (s *ShareService) Unpublish(shareID string) error {
 		return fmt.Errorf("请选择要取消的共享")
 	}
 	return s.d.Share.Unpublish(shareID)
+}
+
+// HostFile 把一个文件的内容托管到服务端（C-03）。
+//
+// 同步执行：大文件可能要等较久，但结论（成功 / 配额不足 / 未授权）
+// 必须直接回到调用方 —— 异步 + 只进日志的结果就是「点了没反应」。
+func (s *ShareService) HostFile(shareID, path string) (HostingResultDTO, error) {
+	if s.d.Hosting == nil {
+		return HostingResultDTO{}, fmt.Errorf("内容托管未启用")
+	}
+	if shareID == "" || path == "" {
+		return HostingResultDTO{}, fmt.Errorf("请选择要托管的文件")
+	}
+	res, err := s.d.Hosting.HostFile(context.Background(), shareID, path)
+	if err != nil {
+		return HostingResultDTO{}, err
+	}
+	return HostingResultDTO{
+		ShareID: res.ShareID, Path: res.Path, Hash: res.Hash,
+		Size: res.Size, Dedup: res.Dedup,
+	}, nil
+}
+
+// UnhostFile 取消托管并释放配额。
+func (s *ShareService) UnhostFile(shareID, path string) error {
+	if s.d.Hosting == nil {
+		return fmt.Errorf("内容托管未启用")
+	}
+	if shareID == "" || path == "" {
+		return fmt.Errorf("请选择要取消托管的文件")
+	}
+	return s.d.Hosting.UnhostFile(context.Background(), shareID, path)
+}
+
+// HostingUsage 返回内容托管的配额用量（界面用来提示「还能托管多少」）。
+func (s *ShareService) HostingUsage() (HostingUsageDTO, error) {
+	if s.d.Hosting == nil {
+		return HostingUsageDTO{}, fmt.Errorf("内容托管未启用")
+	}
+	u, err := s.d.Hosting.Usage(context.Background())
+	if err != nil {
+		return HostingUsageDTO{}, err
+	}
+	return HostingUsageDTO{
+		Used: u.Used, Quota: u.Quota, RefCount: u.RefCount, BlobCount: u.BlobCount,
+	}, nil
 }
 
 // Refresh 重新扫描共享根目录（磁盘内容变了之后用）。
@@ -1457,7 +1622,7 @@ func (s *ShareService) Refresh(shareID string) (ShareDTO, error) {
 	if err != nil {
 		return ShareDTO{}, err
 	}
-	return ToShareDTO(sh), nil
+	return s.shareDTO(sh), nil
 }
 
 // SetVisibility 修改一条本机共享的可见性。
@@ -1479,7 +1644,7 @@ func (s *ShareService) SetVisibility(shareID, visType string, allowed []string) 
 	if err != nil {
 		return ShareDTO{}, err
 	}
-	return ToShareDTO(sh), nil
+	return s.shareDTO(sh), nil
 }
 
 // Browse 返回一条共享的文件清单（可浏览自己的，也可浏览他人的）。

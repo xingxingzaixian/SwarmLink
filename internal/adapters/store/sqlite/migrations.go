@@ -325,6 +325,41 @@ ALTER TABLE transfer_jobs ADD COLUMN resume_from INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE peers ADD COLUMN app_version TEXT NOT NULL DEFAULT '';
 `,
 	},
+	{
+		version: 10,
+		name:    "server_sync",
+		// 服务端离线消息的同步游标（C-01）。
+		//
+		// 为什么单独一张表而不是塞进 conversations / 一张大杂烩 KV：
+		// 这张表回答的是「本机在服务端上读到第几条」，与服务端身份绑定、
+		// 与任何一条本地消息都无关；混进业务表会让「清了这一行」变得
+		// 看起来像在删数据。
+		//
+		// value 用 INTEGER 而不是 TEXT：服务端的 seq 是 int64，
+		// 存成文本会让「只前进不后退」的比较退化成字符串比较。
+		//
+		// 沿用 v3–v9 的既定做法：纯 CREATE TABLE，零重建。
+		sql: `
+CREATE TABLE IF NOT EXISTS server_sync (
+    key   TEXT PRIMARY KEY,
+    value INTEGER NOT NULL DEFAULT 0
+);
+`,
+	},
+	{
+		version: 11,
+		name:    "transfer_via_relay",
+		// 兜底中继标记（C-06）。
+		//
+		// 为什么落库：界面要明确区分「直连」与「经服务器转发」——
+		// 后者会吃服务器带宽、有限速，用户有权知道这次传输不是点对点的。
+		//
+		// 沿用 v3–v8 的既定做法：纯 ADD COLUMN，零重建。
+		// 默认 0 = 走直连，历史行天然正确。
+		sql: `
+ALTER TABLE transfer_jobs ADD COLUMN via_relay INTEGER NOT NULL DEFAULT 0;
+`,
+	},
 }
 
 func migrationChecksum(sql string) string {

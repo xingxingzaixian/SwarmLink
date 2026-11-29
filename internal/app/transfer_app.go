@@ -46,6 +46,20 @@ type TransferApp struct {
 	// 而"要不要收下这个文件"本来就是接收方的决定。
 	MaxFileSize int64
 
+	// ServerPolicy 返回服务端下发的策略（C-07），nil 表示未接入增强服务端。
+	//
+	// 用它执行 max_file_size：服务端策略是管理员对整网的约束，
+	// 超限的文件在发送前就要拒绝 —— 否则会先读一整遍磁盘算哈希，
+	// 最后仍然卡在服务端（中继）或托管入口上。
+	ServerPolicy ports.ServerPolicySource
+
+	// Relay 提供兜底中继会话（C-06）：P2P 不可达、而两端都连着服务端时，
+	// 由服务端转发文件。nil = 不启用（纯 P2P 行为，与过去一致）。
+	//
+	// 中继只是换了一条路：传的还是同一套文件传输帧，
+	// 位图、重试、暂停恢复、落盘校验全部复用现有实现。
+	Relay RelayProvider
+
 	// MaxRetries 是自动重试次数上限，0 表示用默认值。见 transfer_waiting.go
 	// 里"对端在、但每次尝试都失败"与"对端不在、继续等"的区分。
 	MaxRetries int
@@ -454,6 +468,15 @@ func (a *TransferApp) sendFile(
 		return job, fmt.Errorf("transfer: empty file")
 	}
 
+	// 服务端策略的单文件上限：在算哈希与拨号之前就拒绝。
+	// 放在这里而不是 META 之后，是为了不把一个注定被拒的文件先读一整遍。
+	if !isDir {
+		if limit := a.serverMaxFileSize(); limit > 0 && statSize > limit {
+			return job, fmt.Errorf("transfer: 文件大小 %s 超过服务端允许的单文件上限（%s）",
+				formatBytes(statSize), formatBytes(limit))
+		}
+	}
+
 	// 2) 对端明显不在 → 直接落等待，连哈希都不做。
 	//
 	//    这是本次改动的核心：过去会先算完整文件 SHA-256 再拨号失败，
@@ -561,7 +584,25 @@ func (a *TransferApp) sendFile(
 
 	sess, err := a.session(ctx, peerID)
 	if err != nil {
-		return job, err
+		// P2P 不可达：尝试服务端兜底中继（C-06）。
+		//
+		// 中继只在「策略允许 + 对方也连着服务端」时可用；拿不到就【原样返回
+		// 原错误】—— 统一出口会把它转成「等待对方上线」，那正是 P2P 不可达时
+		// 应有的状态（对方上线后仍可走直连）。
+		rs, rerr := a.openRelaySession(ctx, peerID, jobID, job.FileName, size)
+		if rerr != nil {
+			if a.lg != nil {
+				a.lg.Info("transfer: 兜底中继不可用，保持等待直连",
+					"peer_id", peerID.String(), "err", rerr)
+			}
+			return job, err
+		}
+		sess = rs
+		// 记下「这次走的是服务器」：界面要能把它与直连区分开。
+		job.ViaRelay = true
+		if uerr := a.store.UpsertJob(job); uerr != nil {
+			return job, uerr
+		}
 	}
 
 	sj := &sendJob{
@@ -1234,6 +1275,21 @@ func (a *TransferApp) HandleFileDoneAck(_ ports.Session, f protocol.Frame) error
 // 只针对「超过接收上限」：其余校验（空文件、坏 rel_path）都是协议非法，
 // 走的是报错路径而不是拒收路径 —— 那类问题的原因是"对方发错了"，
 // 不是"本机不收"，混在一起会让用户去改一个改不动的设置。
+// serverMaxFileSize 返回服务端策略允许的单文件上限；0 表示不限（或没有策略）。
+//
+// 与 MaxFileSize 的方向相反：那个是「我愿意收多大」，这个是「服务端允许我发多大」。
+// 两者不能合并成一个字段 —— 合并后用户改本地接收上限会顺带改变发送行为。
+func (a *TransferApp) serverMaxFileSize() int64 {
+	if a.ServerPolicy == nil {
+		return 0
+	}
+	pol, ok := a.ServerPolicy()
+	if !ok {
+		return 0
+	}
+	return pol.MaxFileSize
+}
+
 func (a *TransferApp) metaRejectReason(meta protocol.FileMeta) string {
 	if meta.IsDir || a.MaxFileSize <= 0 {
 		return ""
@@ -1381,6 +1437,22 @@ func (a *TransferApp) session(ctx context.Context, peerID identity.NodeID) (port
 		return nil, fmt.Errorf("transfer: no known address for peer %s", peerID)
 	}
 	return a.conns.Dial(ctx, peerID, p.LastAddr)
+}
+
+// openRelaySession 在 P2P 不可达时申请一条兜底中继会话（C-06）。
+//
+// 单独一个方法是为了让「没启用中继」与「中继申请失败」有明确的区别：
+// 前者不该打日志（那是默认状态），后者值得记一笔。
+func (a *TransferApp) openRelaySession(
+	ctx context.Context,
+	peerID identity.NodeID,
+	transferID, fileName string,
+	fileSize int64,
+) (ports.Session, error) {
+	if a.Relay == nil {
+		return nil, errors.New("transfer: 未启用兜底中继")
+	}
+	return a.Relay.OpenRelaySession(ctx, peerID, transferID, fileName, fileSize)
 }
 
 func (a *TransferApp) putSender(sj *sendJob) {

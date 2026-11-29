@@ -599,9 +599,12 @@ async function restoreView(): Promise<void> {
           <Icon name="share" :size="15" />
           <span>共享中心</span>
         </button>
-        <button class="icon-btn" :title="ui.theme === 'light' ? '切换到深色主题' : '切换到浅色主题'"
-          :aria-label="ui.theme === 'light' ? '切换到深色主题' : '切换到浅色主题'" @click="ui.toggleTheme()">
-          <Icon :name="ui.theme === 'light' ? 'moon' : 'sun'" :size="18" />
+        <!-- 三态循环：深色 → 浅色 → 跟随系统 → 深色。标题说明下一次点击会到哪。 -->
+        <button class="icon-btn"
+          :title="ui.theme === 'dark' ? '切换到浅色主题' : ui.theme === 'light' ? '切换到跟随系统' : '切换到深色主题'"
+          :aria-label="ui.theme === 'dark' ? '切换到浅色主题' : ui.theme === 'light' ? '切换到跟随系统' : '切换到深色主题'"
+          @click="ui.toggleTheme()">
+          <Icon :name="ui.theme === 'dark' ? 'sun' : ui.theme === 'light' ? 'moon' : 'monitor'" :size="18" />
         </button>
       </div>
     </header>

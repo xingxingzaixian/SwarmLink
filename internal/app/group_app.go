@@ -38,6 +38,20 @@ type GroupApp struct {
 	// MaxDialConcurrency 是扇出时的并发拨号上限，避免瞬间 SYN 密集。
 	MaxDialConcurrency int
 	MaxBackoff         time.Duration
+	// relay 是服务端群广播通道（C-05）。nil 表示未接入增强服务端，
+	// 此时群聊行为与过去完全一致（只走 P2P 扇出）。
+	relayMu sync.RWMutex
+	relay   ports.GroupRelay
+
+	// 名册上报的顺序控制。
+	//
+	// 「改一次名册就异步报一次」有个天然的顺序问题：两次变更会起两个
+	// goroutine，谁先跑到服务端是不确定的 —— 旧快照后到会把新快照覆盖掉，
+	// 表现是「刚踢掉的人又开始收消息」。做法是同一群按版本号 + 串行锁：
+	// 只有最新版本会真正发出，旧版本直接跳过。
+	rosterMu    sync.Mutex
+	rosterSeq   map[string]uint64
+	rosterLocks map[string]*sync.Mutex
 	// SyncInterval 是名册摘要抽查的间隔（0 = 默认 60s）。
 	//
 	// 抽查是「推送与拉取都静默丢失」时的兜底：局域网里丢包罕见但并非不可能，
@@ -68,6 +82,91 @@ func NewGroupApp(
 		MaxDialConcurrency: 8,
 		MaxBackoff:         5 * time.Minute,
 		SyncInterval:       defaultSyncInterval,
+	}
+}
+
+// SetRelay 注入服务端群广播通道（组合根调用）。
+//
+// 注入时会立刻补一次名册同步：启动前就已存在的群不会再经历 commitGroup，
+// 只靠变更时上报会让「升级前建好的群」永远进不了服务端名册。
+func (a *GroupApp) SetRelay(r ports.GroupRelay) {
+	a.relayMu.Lock()
+	a.relay = r
+	a.relayMu.Unlock()
+	if r == nil {
+		return
+	}
+	go a.syncRostersToServer(context.Background())
+}
+
+// relayHost 取当前通道（注入可能晚于 Start，裸字段会有数据竞争）。
+func (a *GroupApp) relayHost() ports.GroupRelay {
+	a.relayMu.RLock()
+	defer a.relayMu.RUnlock()
+	return a.relay
+}
+
+// syncRostersToServer 把所有群的名册与订阅同步一次。
+//
+// 60s 的抽查循环也会调它：重连之后服务端那份名册可能已经落后
+// （离线期间改过名册），而订阅是跟着连接走的 —— 连接没了就全丢。
+func (a *GroupApp) syncRostersToServer(ctx context.Context) {
+	r := a.relayHost()
+	if r == nil || !r.Connected() {
+		return
+	}
+	for _, g := range a.groups.List() {
+		a.pushRosterToServer(ctx, g)
+	}
+}
+
+// syncGroupToServer 同步单个群：群主交名册，成员订阅推送。
+//
+// 同步执行（调用方负责放到 goroutine）：loopSync 是顺序节拍，
+// 并发只会让同一批请求互相叠加重试。
+func (a *GroupApp) syncGroupToServer(ctx context.Context, r ports.GroupRelay, g group.Group) {
+	// 每个请求单独限时：一个群卡住不能把后面所有群的同步一起拖住。
+	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	if g.OwnerID == a.self && len(g.Members) > 0 {
+		members := make([]string, 0, len(g.Members))
+		for _, m := range g.ActiveMembers() {
+			members = append(members, m.NodeID.String())
+		}
+		res, err := r.SetMembers(reqCtx, ports.GroupRoster{
+			GroupID: g.ID,
+			Name:    g.Name,
+			Members: members,
+		})
+		if err != nil {
+			// 服务端不可达是常态（内网没有服务端 / 刚好断线），只记调试日志。
+			if a.lg != nil {
+				a.lg.Debug("group: 同步服务端名册失败", "group_id", g.ID, "err", err)
+			}
+			return
+		}
+		if !res.OK && a.lg != nil {
+			a.lg.Warn("group: 服务端拒绝名册", "group_id", g.ID, "reason", res.Reason)
+		}
+	}
+
+	if g.IsDissolved() {
+		_ = r.Unsubscribe(reqCtx, g.ID)
+		return
+	}
+	// 订阅对群主也必要：群主自己也要收别人发的群消息。
+	_ = r.Subscribe(reqCtx, g.ID)
+}
+
+// unsubscribeFromServer 在退出 / 解散后撤销订阅。
+func (a *GroupApp) unsubscribeFromServer(ctx context.Context, groupID string) {
+	r := a.relayHost()
+	if r == nil || !r.Connected() {
+		return
+	}
+	if err := r.Unsubscribe(context.WithoutCancel(ctx), groupID); err != nil && a.lg != nil {
+		a.lg.Debug("group: 取消群订阅失败", "group_id", groupID, "err", err)
 	}
 }
 
@@ -124,6 +223,9 @@ func (a *GroupApp) loopSync(ctx context.Context) {
 			return
 		case <-t.C:
 			a.SyncOnce(ctx)
+			// 服务端名册也在这里兜底：P2P 的抽查修不了「服务端那份落后」，
+			// 而它决定的正是跨网段成员能不能收到消息。
+			a.syncRostersToServer(ctx)
 		}
 	}
 }
@@ -273,7 +375,50 @@ func (a *GroupApp) commitGroup(ctx context.Context, g group.Group) (group.Group,
 	}
 	a.publishGroup(g)
 	go a.broadcastMeta(ctx, g)
+	a.pushRosterToServer(ctx, g)
 	return g, nil
+}
+
+// pushRosterToServer 异步把单个群的名册 / 订阅同步到服务端。
+//
+// 用 WithoutCancel：调用方的 ctx 常常是 wails 请求的 ctx，UI 一返回就取消，
+// 而上报不该因为「界面已经刷新了」被掐断。
+func (a *GroupApp) pushRosterToServer(ctx context.Context, g group.Group) {
+	r := a.relayHost()
+	if r == nil || !r.Connected() {
+		return
+	}
+	ctx = context.WithoutCancel(ctx)
+
+	a.rosterMu.Lock()
+	if a.rosterSeq == nil {
+		a.rosterSeq = make(map[string]uint64)
+	}
+	if a.rosterLocks == nil {
+		a.rosterLocks = make(map[string]*sync.Mutex)
+	}
+	a.rosterSeq[g.ID]++
+	seq := a.rosterSeq[g.ID]
+	lk := a.rosterLocks[g.ID]
+	if lk == nil {
+		lk = &sync.Mutex{}
+		a.rosterLocks[g.ID] = lk
+	}
+	a.rosterMu.Unlock()
+
+	go func() {
+		lk.Lock()
+		defer lk.Unlock()
+		// 排队期间可能又改了名册：这次跳过。发旧快照只会让服务端短暂
+		// 退回旧状态（例如刚踢掉的人重新开始收消息），没有任何收益。
+		a.rosterMu.Lock()
+		latest := a.rosterSeq[g.ID]
+		a.rosterMu.Unlock()
+		if latest != seq {
+			return
+		}
+		a.syncGroupToServer(ctx, r, g)
+	}()
 }
 
 // publishGroup 广播一次群状态变化（UI 据此刷新面板与会话标题）。
@@ -457,6 +602,9 @@ func (a *GroupApp) Leave(ctx context.Context, groupID string) (group.Group, erro
 	}
 	a.publishGroup(g)
 	go a.broadcastLeave(ctx, g, leftSeq, sig)
+	// 退出后不再订阅该群：不撤的话服务端会继续推给它（名册更新前仍有残留），
+	// 本地只能靠「成员资格校验」丢弃 —— 白耗流量，也会让「已退出」看起来不可靠。
+	go a.unsubscribeFromServer(ctx, g.ID)
 	return g, nil
 }
 
@@ -542,6 +690,9 @@ func (a *GroupApp) ApplyMeta(g group.Group) error {
 			return err
 		}
 		a.publishGroup(sanitized)
+		// 新认识的群也要订阅：否则「刚被拉进群」的人收不到后续实时推送，
+		// 只能等 30s 一次的 SYNC 补齐（跨网段体验就直接退化成轮询）。
+		a.pushRosterToServer(context.Background(), sanitized)
 		return nil
 	}
 
@@ -568,6 +719,9 @@ func (a *GroupApp) ApplyMeta(g group.Group) error {
 		return err
 	}
 	a.publishGroup(cur)
+	// 名册变了（或只是刚同步到）就上报一次：群主换了设备、重装、
+	// 或服务端被清理过，都是靠这条路径把名册重新交上去的。
+	a.pushRosterToServer(context.Background(), cur)
 	return nil
 }
 
@@ -661,7 +815,52 @@ func (a *GroupApp) send(ctx context.Context, groupID, content string, msgType me
 		return msg, nil
 	}
 	go a.fanout(ctx, g, msg)
+	// 服务端扇出与 P2P 并行：不同网段的成员 P2P 根本不可达，
+	// 没有这条路径时「群消息」在跨网段场景下等于没发出去。
+	a.sendViaServer(ctx, g, msg)
 	return msg, nil
+}
+
+// sendViaServer 把同一条群消息交给服务端广播（C-05）。
+//
+// 用同一个 msg_id：接收端按 msg_id 幂等落库，服务端也按 (recipient, msg_id)
+// 幂等，所以「P2P 也送到了 + 服务端也送到了」不会变成两条消息。
+//
+// 返回值【不参与出队判定】：服务端的 delivered/stored 是它那份名册的统计，
+// 本地可能刚拉进人还没同步过去。真正的完成条件仍是按成员的 P2P ACK
+// （见 HandleGroupAck）—— 把它当成「全员送达」会让新成员永久收不到消息。
+func (a *GroupApp) sendViaServer(ctx context.Context, g group.Group, msg message.Message) {
+	r := a.relayHost()
+	if r == nil || !r.Connected() {
+		return
+	}
+	ctx = context.WithoutCancel(ctx)
+	go func() {
+		res, err := r.SendGroup(ctx, ports.GroupOutbound{
+			GroupID: g.ID,
+			MsgID:   msg.MsgID,
+			Content: msg.Content,
+			MsgType: string(msg.MsgType),
+			FileID:  msg.FileID,
+			SentAt:  msg.SentAt.UnixMilli(),
+		})
+		if err != nil {
+			if a.lg != nil {
+				a.lg.Debug("group: 服务端扇出失败，保留 P2P 与 outbox", "group_id", g.ID, "msg_id", msg.MsgID, "err", err)
+			}
+			return
+		}
+		if !res.OK {
+			if a.lg != nil {
+				a.lg.Warn("group: 服务端拒绝群消息", "group_id", g.ID, "msg_id", msg.MsgID, "reason", res.Reason)
+			}
+			return
+		}
+		if a.lg != nil {
+			a.lg.Debug("group: 服务端已扇出", "group_id", g.ID, "msg_id", msg.MsgID,
+				"delivered", res.Delivered, "stored", res.Stored)
+		}
+	}()
 }
 
 // activeOthers 返回除自己以外的 active 成员（判据是票号，不是 State 缓存）。
@@ -901,6 +1100,80 @@ func (a *GroupApp) HandleGroupMsg(sess ports.Session, f protocol.Frame) error {
 	return a.sendAck(sess, gm.MsgID)
 }
 
+// HandleServerMessage 落库一条服务端下发的群消息（C-05）。
+//
+// 两条来路共用：实时推送 GROUP_MSG，以及重连后 SYNC_RESP.messages 里
+// group_id 非空的那批（服务端为离线成员逐条托管）。按 msg_id 幂等，
+// 重复到达只会展示一次 —— 这正是「同一条消息从 P2P 与服务端各来一次」的解法。
+//
+// 与单聊的差别只有一处：会话 ID 由 group_id 决定，不能像单聊那样按对端 ID 重算。
+func (a *GroupApp) HandleServerMessage(sm ports.ServerMessage) error {
+	if sm.GroupID == "" || sm.MsgID == "" {
+		return nil
+	}
+	senderID, err := identity.ParseNodeID(sm.SenderID)
+	if err != nil {
+		// 跳过而不是报错：一条坏消息不能让同步游标钉在这里反复拉取。
+		if a.lg != nil {
+			a.lg.Warn("group: 服务端群消息的发送方非法，已跳过",
+				"msg_id", sm.MsgID, "sender", sm.SenderID)
+		}
+		return nil
+	}
+
+	if g, ok := a.groups.Get(sm.GroupID); ok {
+		if g.IsDissolved() {
+			// 解散后服务端名册可能还没更新，本地名册是最终事实。
+			return nil
+		}
+		// 成员资格用【当前】名册判定：服务端那份可能落后（被踢后仍会托管几条）。
+		if m, ok := g.Member(senderID); !ok || !m.Active() {
+			return nil
+		}
+	}
+	// 本地还不认识这个群时仍然落库：成员常常「先收到消息、后同步到名册」
+	// （群主刚拉人，或跨网段冷启动）。丢掉等于新成员永远看不到第一条消息，
+	// 而服务端那条记录已经托管过，不会再有第二次机会。
+
+	sentAt := a.clk.Now()
+	if sm.SentAt > 0 {
+		sentAt = time.UnixMilli(sm.SentAt)
+	}
+	msgType := message.MsgType(sm.MsgType)
+	if msgType == "" {
+		msgType = message.MsgTypeText
+	}
+	content := sm.Content
+	if msgType == message.MsgTypeImage {
+		sanitized, ok := sanitizeImageContent(content)
+		if !ok {
+			return nil // 坏图片：丢弃，但算「已处理」，游标继续推进
+		}
+		content = sanitized
+	}
+
+	m := message.Message{
+		MsgID:     sm.MsgID,
+		ConvID:    message.GroupConvID(sm.GroupID),
+		SenderID:  senderID,
+		Direction: message.DirectionIn,
+		Content:   content,
+		MsgType:   msgType,
+		FileID:    sm.FileID,
+		SentAt:    sentAt,
+		RecvAt:    a.clk.Now(),
+		State:     message.StateDelivered,
+	}
+	inserted, err := a.store.AppendIfAbsent(m)
+	if err != nil {
+		return err
+	}
+	if inserted && a.bus != nil {
+		a.bus.Publish(eventbus.TopicChatReceived, m)
+	}
+	return nil
+}
+
 // HandleGroupMeta 处理群元数据传播。
 func (a *GroupApp) HandleGroupMeta(_ ports.Session, f protocol.Frame) error {
 	g, err := decodeGroupMeta(f.Payload)
@@ -986,6 +1259,10 @@ func (a *GroupApp) SweepOutbox(ctx context.Context) {
 			}
 		}
 		a.fanout(ctx, g, msg)
+		// 服务端补投：发送那一刻可能没连上服务端（或服务端策略刚打开），
+		// 只重试 P2P 会让跨网段成员永远收不到 —— 他们的 P2P 本来就不可达。
+		// 服务端按 (recipient, msg_id) 幂等，重复提交不会产生重复消息。
+		a.sendViaServer(ctx, g, msg)
 		_ = a.store.BumpAttempt(e.MsgID, now.Add(backoff))
 	}
 }

@@ -15,6 +15,16 @@
 import { Call as $Call, CancellablePromise as $CancellablePromise } from "@wailsio/runtime";
 
 /**
+ * ResolveClose 结算一次「关闭询问」（前端选择退出或最小化后调用）。
+ * 
+ * 未注入（单测 / 没在询问）时静默返回 nil：前端可能因为超时与用户点击
+ * 撞车而多调一次，这种重复不该变成用户眼前的报错。
+ */
+export function ResolveClose(action: string): $CancellablePromise<void> {
+    return $Call.ByID(2521969967, action);
+}
+
+/**
  * SetActiveConversation 记录前端当前打开的会话 id（未打开任何会话时传空串）。
  */
 export function SetActiveConversation(convID: string): $CancellablePromise<void> {

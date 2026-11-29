@@ -211,7 +211,12 @@ func main() {
 	}
 
 	// 1. 先起后端：网络/存储起不来时，GUI 必须明确报错而不是静默半死。
-	node, err := bootstrap.Start(context.Background(), bootstrap.Options{Level: slog.LevelInfo})
+	node, err := bootstrap.Start(context.Background(), bootstrap.Options{
+		Level: slog.LevelInfo,
+		// 同一个日志句柄同时喂给 slog：GUI 没有控制台，
+		// 应用层日志（上报失败、策略变更…）不落盘就等于没有。
+		LogWriter: logFile,
+	})
 	if err != nil {
 		reportFatalStartup(logFile, logPath, logErr, err)
 		os.Exit(1)
@@ -251,6 +256,14 @@ func main() {
 	// 全屏窗口在每块显示器上）。它必须在这里就注入 —— 但它要用的
 	// *application.App 是下一步才创建的，所以它内部留了一个延迟绑定的引用。
 	overlayHost := wadapter.NewWailsOverlayHost()
+
+	// 关闭询问的在途状态。声明在这里（而不是关闭钩子旁边）是因为
+	// Deps.ResolveClose 要读它，而 Deps 在这一行下面就要构造了。
+	var (
+		quitting  atomic.Bool // 已经进入退出流程
+		closeMu   sync.Mutex  // 保护 closeWait
+		closeWait chan string // 非 nil = 正在等用户选择
+	)
 	services := wadapter.NewServices(wadapter.Deps{
 		Self: wadapter.SelfInfo{
 			NodeID:      node.KP.NodeID(),
@@ -262,9 +275,13 @@ func main() {
 		Chat:         node.ChatApp,
 		Transfer:     node.TransferApp,
 		Group:        node.GroupApp,
+		Presence:     node.PresenceApp,
+		Server:       node.ServerApp,
+		Credentials:  node.Credentials,
 		Peers:        node.PeerApp,
 		Discovery:    node.DiscApp,
 		Share:        node.ShareApp,
+		Hosting:      node.HostingApp,
 		PeerDir:      node.PeerDir,
 		TransferRepo: node.Transfers,
 		GroupRepo:    node.Groups,
@@ -296,9 +313,57 @@ func main() {
 		},
 		SetActiveConv: setActiveConv,
 		Update:        node.UpdateApp,
-		Cfg:           node.Cfg,
-		ConfigDir:     node.ConfigDir,
-		LogPath:       logPath,
+		// 局域网下载页：把适配器的状态翻译成 DTO（wails 包不许 import 它）。
+		DownloadPage: func() wadapter.DownloadPageDTO {
+			if node.DownloadPage == nil {
+				return wadapter.DownloadPageDTO{}
+			}
+			st := node.DownloadPage.Status()
+			return wadapter.DownloadPageDTO{
+				Enabled:  st.Enabled,
+				Running:  st.Running,
+				Port:     st.Port,
+				URLs:     st.URLs,
+				Version:  st.Version,
+				FileName: st.FileName,
+				Size:     st.Size,
+				SHA256:   st.SHA256,
+				Error:    st.Error,
+			}
+		},
+		ApplyDownloadPage: func(enabled bool, port int) error {
+			if node.DownloadPage == nil {
+				return nil
+			}
+			return node.DownloadPage.Apply(enabled, port)
+		},
+		OpenDownloadPage: func() error {
+			if node.DownloadPage == nil {
+				return fmt.Errorf("下载页不可用")
+			}
+			return node.DownloadPage.OpenInBrowser()
+		},
+		// 关闭询问的结论由前端送回：tray = 收进托盘，其余一律按退出处理。
+		//
+		// 用带缓冲的通道 + 非阻塞发送：前端可能因为「倒计时到 0」与
+		// 「用户最后一下点击」几乎同时发生而多送一次结论，重复的那次
+		// 必须静默丢弃，不能让界面因为一次无关的调用报错。
+		ResolveClose: func(action string) error {
+			closeMu.Lock()
+			ch := closeWait
+			closeMu.Unlock()
+			if ch == nil {
+				return nil // 没有在询问（例如上一次已经结算过）
+			}
+			select {
+			case ch <- action:
+			default:
+			}
+			return nil
+		},
+		Cfg:       node.Cfg,
+		ConfigDir: node.ConfigDir,
+		LogPath:   logPath,
 		// 截屏：抓本机屏幕的平台能力（纯本地，无远端触发路径）。
 		Capturer: screencap.New(),
 		// 截屏：开覆盖层窗口的能力（选区与标注都在那层窗口里做）。
@@ -332,6 +397,8 @@ func main() {
 			application.NewService(services.Appearance),
 			application.NewService(services.Screenshot),
 			application.NewService(services.Shortcut),
+			application.NewService(services.Server),
+			application.NewService(services.Download),
 			application.NewService(sysNotify),
 		},
 		Assets: application.AssetOptions{
@@ -377,6 +444,13 @@ func main() {
 
 	// 覆盖层窗口宿主现在可以拿到 app 了（app 是上面才创建出来的）。
 	overlayHost.SetApp(app)
+
+	// 「在本机默认浏览器打开下载页」直接交给 Wails 的 Browser 管理器：
+	// 它按平台走原生 Shell / xdg-open / open，适配器里不必再拼 rundll32
+	// 参数（地址带 & 会被 shell 截断），也不必维护三套 exec 分支。
+	if node.DownloadPage != nil {
+		node.DownloadPage.SetOpenURL(app.Browser.OpenURL)
+	}
 
 	// ---------------------------------------------------------------------
 	// 全局热键（应用失焦也要生效）
@@ -465,6 +539,31 @@ func main() {
 	// 没法显示「被哪个程序占了」。
 	app.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(*application.ApplicationEvent) {
 		services.Shortcut.ReloadGlobal()
+		// 尽力发一次当前系统主题（WebView 可能还没订阅完，前端初始值仍以
+		// prefers-color-scheme 媒体查询为准，见 stores/ui.ts）。
+		app.Event.Emit(wadapter.EventSystemTheme, map[string]any{"dark": app.Env.IsDarkMode()})
+	})
+
+	// 系统级「用本应用打开文件 / 用自定义 URL 协议唤起」。
+	//
+	// Wails 已经把平台差异（Windows 启动参数、macOS AppleEvent、
+	// Linux x-scheme-handler）收敛成这两个 ApplicationEvent，外壳只负责
+	// 转成前端事件，不再需要自己写 NSIS 关联宏或解析 args。
+	//
+	// 目前 build/config.yml 未启用 fileAssociations / protocols（项目既没有
+	// 专属文件格式，也还没定义 deep link 语义），这两个监听是能力预留：
+	// 一旦配置启用，前端订阅对应事件即可，无需再改外壳。
+	app.Event.OnApplicationEvent(events.Common.ApplicationOpenedWithFile, func(e *application.ApplicationEvent) {
+		app.Event.Emit(wadapter.EventOpenedWithFile, map[string]any{"filename": e.Context().Filename()})
+	})
+	app.Event.OnApplicationEvent(events.Common.ApplicationLaunchedWithUrl, func(e *application.ApplicationEvent) {
+		app.Event.Emit(wadapter.EventLaunchedWithUrl, map[string]any{"url": e.Context().URL()})
+	})
+
+	// 系统明暗主题变化：v3.1.0 已经把 Windows / macOS / Linux 的检测差异
+	// 收敛进 ThemeChanged（Linux 改为读 settings portal），外壳只做转发。
+	app.Event.OnApplicationEvent(events.Common.ThemeChanged, func(e *application.ApplicationEvent) {
+		app.Event.Emit(wadapter.EventSystemTheme, map[string]any{"dark": e.Context().IsDarkMode()})
 	})
 
 	// 用户点了系统通知：把窗口叫到前台，并让前端切到对应会话。
@@ -503,6 +602,9 @@ func main() {
 		})
 	}
 	node.UpdateApp.Quit = func() {
+		// 这条路径必须【无条件】退出：安装器已经在等，停在
+		// 「退出还是最小化」的弹框上就等于更新装不上。
+		quitting.Store(true)
 		// 给安装器的分离进程一点启动时间，再退出自己。
 		// 不 sleep 的话极少数情况下会在 cmd 被调度之前退出，
 		// 表现就是「点了立即更新，程序关了但没重装」。
@@ -769,47 +871,105 @@ func main() {
 	trayItem.OnClick(func(*application.Context) {
 		setNotifyOption(notifyOptTray, trayItem.Checked())
 	})
+
 	autoStartItem := menu.AddCheckbox("开机自启动", true).SetChecked(node.Cfg.Startup.AutoStart)
 	autoStartItem.OnClick(func(*application.Context) {
 		setNotifyOption(notifyOptAutoStart, autoStartItem.Checked())
 	})
 	menu.AddSeparator()
-	menu.Add("退出").OnClick(func(*application.Context) { app.Quit() })
+	menu.Add("退出").OnClick(func(*application.Context) {
+		// 托盘里点「退出」就是退出：先置位，免得询问模式把它也拦成一次提问。
+		quitting.Store(true)
+		app.Quit()
+	})
 	tray.SetMenu(menu)
 	tray.OnClick(showWindow)
 	trayOK.Store(true)
 
-	// 关闭按钮：默认收进托盘而不是退出。
+	// 关闭按钮：勾了「关闭时最小化到托盘」就直接收进托盘；
+	// 没勾（默认）就每次问一句「退出程序 / 最小化到托盘」。
 	//
 	// macOS 的 MacOptions.ApplicationShouldTerminateAfterLastWindowClosed 已置为
 	// false（见上面创建应用处），因此「关掉最后一个窗口」不再等于「退出进程」，
 	// 收进托盘与真正退出都由这里显式决定。
-	var quitting atomic.Bool
+	//
+	// quitNow 是唯一的退出入口：CompareAndSwap 保证 app.Quit 只被调一次 ——
+	// 关闭询问的超时与用户的点击可能同时到达，重复调用会让退出流程走两遍。
+	quitNow := func() {
+		if !quitting.CompareAndSwap(false, true) {
+			return
+		}
+		go app.Quit()
+	}
+
+	// askClose 先问用户「退出还是收进托盘」，没人选就按默认（退出）处理。
+	//
+	// 【必须在 goroutine 里跑】关闭钩子运行在 UI 线程上，在那里等结论会把
+	// 弹框的渲染与点击一起堵死 —— 于是必然等到超时，永远等于「直接退出」。
+	askClose := func() {
+		closeMu.Lock()
+		if closeWait != nil {
+			// 已经在问了：连点关闭不该叠出第二个倒计时。
+			closeMu.Unlock()
+			return
+		}
+		ch := make(chan string, 1)
+		closeWait = ch
+		closeMu.Unlock()
+
+		// 先叫到前台再问：窗口可能被别的窗口挡着、或处于最小化状态，
+		// 否则会出现「弹框在后台、用户没看见、十秒后程序退了」。
+		// 走 showWindow 而不是 Show：它还会 Restore，能从最小化还原。
+		showWindow()
+		app.Event.Emit(wadapter.EventCloseRequested, map[string]any{
+			"timeoutMs": closeAskTimeout.Milliseconds(),
+		})
+
+		action := wadapter.CloseActionQuit
+		select {
+		case action = <-ch:
+		case <-time.After(closeAskTimeout):
+			slog.Info("关闭询问超时，按默认退出处理")
+		}
+
+		closeMu.Lock()
+		closeWait = nil
+		closeMu.Unlock()
+
+		if action == wadapter.CloseActionTray {
+			win.Hide()
+			go blinkTray(tray)
+			return
+		}
+		quitNow()
+	}
+
 	win.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
 		if quitting.Load() {
 			// 已经在退出流程里（app.Quit 会再走一遍窗口关闭）：
 			// 放行原生关闭，否则 "最小化到托盘" 会把窗口又拦下来。
 			return
 		}
+		// 三种结局都要由自己决定窗口去向，因此一律先拦下原生关闭。
+		e.Cancel()
+
 		for _, a := range notifier.OnWindowClose() {
-			if a.Kind == capp.ActHideToTray {
-				e.Cancel()
+			switch a.Kind {
+			case capp.ActHideToTray:
 				win.Hide()
 				// 「我还在这儿」：刚隐藏时闪几下托盘图标。
 				// 否则用户看到窗口消失会以为程序退出了 —— 托盘里多出一个小图标
 				// 这件事，很多人根本不会注意到。
 				go blinkTray(tray)
 				return
+			case capp.ActAskClose:
+				go askClose()
+				return
 			}
 		}
-		// ActAllowQuit：先取消这次原生关闭，再显式退出。
-		// 直接放行的话窗口会先被默认监听器销毁，进程却留在原地
-		// （macOS 上窗口没了、图标还在），看起来像「关不掉」。
-		e.Cancel()
-		if !quitting.CompareAndSwap(false, true) {
-			return
-		}
-		go app.Quit()
+		// ActAllowQuit：显式退出。直接放行的话窗口会先被默认监听器销毁，
+		// 进程却留在原地（macOS 上窗口没了、图标还在），看起来像「关不掉」。
+		quitNow()
 	})
 
 	// 焦点回到窗口：停闪、未读归零、托盘图标复位。
@@ -880,4 +1040,9 @@ const (
 	hoverLinger = 250 * time.Millisecond
 	// popupLinger 是新消息气泡停留的时长：够看清「谁发来的」，又不至于烦人。
 	popupLinger = 4 * time.Second
+	// closeAskTimeout 是关闭询问的等待上限，超时按默认（退出）处理。
+	//
+	// 10 秒是「够用户反应过来」与「不要把人卡在关不掉的窗口里」之间的折中：
+	// 这个框弹出来时用户往往正要点别处，太短会误退出，太长则像卡死。
+	closeAskTimeout = 10 * time.Second
 )

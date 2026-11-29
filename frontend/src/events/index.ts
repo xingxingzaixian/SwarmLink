@@ -13,12 +13,14 @@ import { Events } from '@wailsio/runtime'
 
 import {
   EV,
+  type CloseRequestEvent,
   type DebugEvent,
   type FilesDroppedEvent,
   type Message,
   type Peer,
   type Screenshot,
   type SystemNotifyEvent,
+  type SystemThemeEvent,
   type UpdateState
 } from '../api/types'
 
@@ -221,6 +223,10 @@ export function registerEvents(): void {
   const transfers = useTransferStore()
   const debug = useDebugStore()
 
+  // 系统主题变化由外壳转发（Wails ThemeChanged）。store 内部会判断
+  // 当前是不是「跟随系统」模式，手动选过主题的用户不会被覆盖。
+  on(EV.systemTheme, (data: SystemThemeEvent) => useUiStore().applySystemTheme(data.dark))
+
   on(EV.debug, (data: DebugEvent) => debug.push(data))
 
   on(EV.peerUpdated, (data: Partial<Peer> & { nodeId: string }) => {
@@ -293,6 +299,14 @@ export function registerEvents(): void {
 
   on(EV.notifyActivated, (data: SystemNotifyEvent) => {
     void handleSystemNotify(data)
+  })
+
+  // 用户点了关闭按钮：外壳拦下了关闭，改成问一句。
+  //
+  // 这里不做任何「要不要问」的判断 —— 那是配置 + 托盘状态决定的，
+  // 后端只在真的要问时才发这个事件。
+  on(EV.closeRequested, (data: CloseRequestEvent) => {
+    useUiStore().askClose(data?.timeoutMs ?? 0)
   })
 
   on(EV.netError, (data: { op: string; peerId: string; error: string }) => {

@@ -7,10 +7,22 @@ export type PanelKind = '' | 'settings' | 'debug' | 'transfers' | 'share' | 'sea
 /** 右栏的两种形态。 */
 export type SideMode = 'info' | 'transfer'
 
-/** 视觉主题。dark = 饱和渐变玻璃；light = QQ 式浅色玻璃。 */
-export type Theme = 'dark' | 'light'
+/**
+ * 视觉主题。dark = 饱和渐变玻璃；light = QQ 式浅色玻璃；
+ * system = 跟随系统明暗（由 Wails ThemeChanged / prefers-color-scheme 驱动）。
+ */
+export type Theme = 'dark' | 'light' | 'system'
 
 const THEME_KEY = 'swarmlink.theme'
+
+/** 系统当前是否深色。浏览器预览与 WebView 都支持这个媒体查询。 */
+function systemPrefersDark(): boolean {
+  try {
+    return window.matchMedia('(prefers-color-scheme: dark)').matches
+  } catch {
+    return true // 拿不到偏好时退回项目默认观感
+  }
+}
 
 /**
  * 界面外壳状态：弹层、右栏形态、轻提示。
@@ -21,21 +33,29 @@ const THEME_KEY = 'swarmlink.theme'
  */
 /**
  * 读取上次选择的主题。
- * 默认 dark（项目的默认观感），只有明确存过 light 才切过去。
- * 存储不可用（隐私模式 / 被禁）时静默退回默认 —— 主题失效不该挡住应用启动。
+ * 新装默认 system（跟随系统，README 承诺的行为）；历史用户存过的
+ * dark / light 原样沿用，不强行改掉他们已经选好的观感。
+ * 存储不可用时静默退回默认 —— 主题失效不该挡住应用启动。
  */
 function storedTheme(): Theme {
   try {
-    return window.localStorage.getItem(THEME_KEY) === 'light' ? 'light' : 'dark'
+    const v = window.localStorage.getItem(THEME_KEY)
+    if (v === 'dark' || v === 'light' || v === 'system') return v
+    return 'system'
   } catch {
     // 隐私模式 / 存储被禁：退回默认，不影响使用
-    return 'dark'
+    return 'system'
   }
 }
 
-/** 把主题写到 <html data-theme> —— 全应用【唯一】改这个属性的地方。 */
-function applyTheme(t: Theme): void {
-  document.documentElement.dataset.theme = t
+/**
+ * 把主题写到 <html data-theme> —— 全应用【唯一】改这个属性的地方。
+ *
+ * system 在这里解析成实际观感，DOM 上永远只有 dark / light：
+ * 这样 CSS 与既有组件都不必认识第三种状态。
+ */
+function applyTheme(t: Theme, systemDark: boolean): void {
+  document.documentElement.dataset.theme = t === 'system' ? (systemDark ? 'dark' : 'light') : t
 }
 
 /** 记住选择。失败不影响主题生效。 */
@@ -80,8 +100,20 @@ export const useUiStore = defineStore('ui', () => {
    *
    * 现在 store 是唯一写者，状态变更与 DOM 写入在同一处完成，不可能错位。
    */
+  const systemDark = ref(systemPrefersDark())
   const theme = ref<Theme>(storedTheme())
-  applyTheme(theme.value)
+  applyTheme(theme.value, systemDark.value)
+
+  // 浏览器预览 / 没收到 Wails 事件时的降级通道：媒体查询自己就会变。
+  // 宿主里 Wails 的 ThemeChanged 也会到达，两者值一致时是幂等的。
+  try {
+    window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', (e) => {
+      systemDark.value = e.matches
+      if (theme.value === 'system') applyTheme('system', systemDark.value)
+    })
+  } catch {
+    /* 老 WebView 不支持媒体查询监听：初始值与 Wails 事件仍然够用 */
+  }
 
   const toast = ref('')
   let toastTimer: number | undefined
@@ -106,6 +138,26 @@ export const useUiStore = defineStore('ui', () => {
 
   function focusSearchBox(): void {
     searchFocusTick.value++
+  }
+
+  /**
+   * 「点关闭按钮后先问一句」弹框的截止时刻（0 = 不显示）。
+   *
+   * 存截止时刻而不是布尔值：弹框要画倒计时，而倒计时必须与后端那 10 秒
+   * 用同一个起点 —— 起点由事件里的 timeoutMs 换算得到，存成 deadline
+   * 就不会出现「界面数到 0 了、后端还要再等两秒」的错位。
+   */
+  const closePromptDeadline = ref(0)
+
+  function askClose(timeoutMs: number): void {
+    // 事件缺字段时退回 10s：弹框宁可按默认值走，也不要因为一个 NaN
+    // 变成「永远不结束」的遮罩。
+    const ms = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 10_000
+    closePromptDeadline.value = Date.now() + ms
+  }
+
+  function clearClosePrompt(): void {
+    closePromptDeadline.value = 0
   }
 
   /**
@@ -153,20 +205,31 @@ export const useUiStore = defineStore('ui', () => {
 
   function setTheme(next: Theme): void {
     theme.value = next
-    applyTheme(next)
+    applyTheme(next, systemDark.value)
     persistTheme(next)
   }
 
   /**
-   * 切换主题。
+   * 外壳转发的系统主题变化（Wails 的 ThemeChanged）。
    *
-   * 基准取「DOM 上当前实际生效的值」，而不是 store 的值：
-   * 这样即使 data-theme 被外部改过（调试、浏览器扩展、遗留状态），
-   * 第一次点击也一定产生可见变化，而不是先空点一次去做对齐。
+   * 只在「跟随系统」模式下写 DOM：手动选过 dark / light 的用户
+   * 不该被系统切换覆盖 —— 那正是他们手动选择的原因。
+   */
+  function applySystemTheme(dark: boolean): void {
+    systemDark.value = dark
+    if (theme.value === 'system') applyTheme('system', dark)
+  }
+
+  /**
+   * 三态循环：dark → light → system → dark。
+   *
+   * 不再以 DOM 上的 data-theme 为基准：system 模式下 DOM 同样是 dark 或
+   * light，靠 DOM 无法区分「固定深色」与「跟随系统恰好是深色」。
+   * store 是唯一写者，以它为基准不会错位。
    */
   function toggleTheme(): void {
-    const applied: Theme = document.documentElement.dataset.theme === 'light' ? 'light' : 'dark'
-    setTheme(applied === 'dark' ? 'light' : 'dark')
+    const current = theme.value
+    setTheme(current === 'dark' ? 'light' : current === 'light' ? 'system' : 'dark')
   }
 
   function closePanel(): void {
@@ -216,12 +279,17 @@ export const useUiStore = defineStore('ui', () => {
     sideMode,
     pinned,
     theme,
+    systemDark,
     setTheme,
     toggleTheme,
+    applySystemTheme,
     pathInputVisible,
     toast,
     searchSeed,
     searchFocusTick,
+    closePromptDeadline,
+    askClose,
+    clearClosePrompt,
     helpVisible,
     toggleHelp,
     focusSearchBox,

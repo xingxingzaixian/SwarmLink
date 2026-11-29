@@ -25,6 +25,10 @@ const (
 	TopicShareUpdated  = "share.updated"
 	TopicNetError      = "net.error"
 	TopicConfigChanged = "config.changed"
+	// TopicServerStatus 是「服务端增强」的接入状态/策略变化（payload: ports.ServerStatus）。
+	// 只在状态或策略真的变化时发布：SYNC_RESP 每 30s 重发同一份策略，
+	// 无条件发布会把设置页变成定时刷新。
+	TopicServerStatus = "server.status"
 )
 
 // TransferFileFailed 文件传输失败事件

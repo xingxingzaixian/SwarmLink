@@ -155,9 +155,13 @@ type TransferDTO struct {
 	WaitReason string `json:"waitReason,omitempty"`
 	// 文件夹批次：BatchID 非空时 RelPath 是它在目录树里的位置（含根名）。
 	// 传输列表靠 RelPath 区分同名的文件（a/dup.txt 与 b/dup.txt）。
-	BatchID   string `json:"batchId,omitempty"`
-	RelPath   string `json:"relPath,omitempty"`
-	IsDir     bool   `json:"isDir,omitempty"`
+	BatchID string `json:"batchId,omitempty"`
+	RelPath string `json:"relPath,omitempty"`
+	IsDir   bool   `json:"isDir,omitempty"`
+	// ViaRelay 表示这条任务走过服务端兜底中继（C-06）。
+	// 界面必须把它与直连区分开：经服务器转发会消耗服务器带宽、有限速，
+	// 用户有权知道这次传输不是点对点的。
+	ViaRelay  bool   `json:"viaRelay,omitempty"`
 	Error     string `json:"error,omitempty"`
 	UpdatedAt int64  `json:"updatedAt"`
 }
@@ -182,6 +186,7 @@ func ToTransferDTO(j transfer.Job) TransferDTO {
 		BatchID:           j.BatchID,
 		RelPath:           j.RelPath,
 		IsDir:             j.IsDir,
+		ViaRelay:          j.ViaRelay,
 		Error:             j.Error,
 		UpdatedAt:         j.UpdatedAt.UnixMilli(),
 	}
@@ -235,6 +240,12 @@ type ShareDTO struct {
 
 	// Online 仅他人共享有意义：发布者此刻在目录里在线且地址可用。
 	Online bool `json:"online"`
+	// Hosted=true 表示这份清单来自【服务端托管索引】（C-02）：
+	// owner 离线时仍能浏览目录，但下载仍需对方上线。
+	//
+	// 与 Online 是两个维度，不能合并：Hosted && Online 意味着「目录来自
+	// 服务端、但对方此刻恰好可达」，此时下载是可行的。
+	Hosted bool `json:"hosted"`
 	// Downloadable 是后端算好的「现在点下载会成功吗」。
 	//
 	// 必须由后端给结论：它同时取决于 Mine / Online / 可见性，让前端把三个
@@ -278,6 +289,7 @@ func ToRemoteShareDTO(s app.RemoteShare) ShareDTO {
 		VisibilityText: s.Visibility.String(),
 		Mine:           false,
 		Online:         s.Online,
+		Hosted:         s.Hosted,
 		Downloadable:   s.Online,
 	}
 }
@@ -295,11 +307,37 @@ type ShareItemDTO struct {
 	Size  int64  `json:"size"`
 	IsDir bool   `json:"isDir,omitempty"`
 	MTime int64  `json:"mtime,omitempty"`
+	// Hosted 表示该文件的内容已托管到服务端（C-03）。
+	//
+	// 判据就是索引里的 sha256：哈希由托管成功后回填，非空即已托管。
+	// 不再额外存一张状态表 —— 两处记录迟早会不一致，而这里只有一处。
+	Hosted bool `json:"hosted,omitempty"`
 }
 
 // ToShareItemDTO 转换条目。
 func ToShareItemDTO(it share.Item) ShareItemDTO {
-	return ShareItemDTO{Path: it.Path, Name: it.Name, Size: it.Size, IsDir: it.IsDir, MTime: it.MTime}
+	return ShareItemDTO{
+		Path: it.Path, Name: it.Name, Size: it.Size, IsDir: it.IsDir,
+		MTime: it.MTime, Hosted: it.Hash != "",
+	}
+}
+
+// HostingResultDTO 是一次内容托管的结果。
+type HostingResultDTO struct {
+	ShareID string `json:"shareId"`
+	Path    string `json:"path"`
+	Hash    string `json:"hash"`
+	Size    int64  `json:"size"`
+	// Dedup 表示服务端已有这份内容（秒传），没有真正上传。
+	Dedup bool `json:"dedup"`
+}
+
+// HostingUsageDTO 是内容托管的配额用量。
+type HostingUsageDTO struct {
+	Used      int64 `json:"used"`
+	Quota     int64 `json:"quota"`
+	RefCount  int   `json:"refCount"`
+	BlobCount int   `json:"blobCount"`
 }
 
 // ShareDownloadDTO 是一次共享下载的受理结果（进度走传输事件）。
@@ -417,6 +455,8 @@ type SettingsDTO struct {
 	Encryption     string `json:"encryption"`
 
 	// 提示行为（设置页与托盘菜单共用同一份配置，两个入口不会不一致）。
+	// NotifyMinimizeToTray 是关闭按钮的【唯一】选项：
+	// 勾选 = 直接收进托盘；不勾选 = 每次关闭都问一句（默认）。
 	NotifySound          bool `json:"notifySound"`
 	NotifyMinimizeToTray bool `json:"notifyMinimizeToTray"`
 	AutoStart            bool `json:"autoStart"`
@@ -431,6 +471,74 @@ type SettingsDTO struct {
 	// 用小时而不是 Duration：设置页是数字输入框，而 TOML 里写 "4h"
 	// 对运维更直观 —— 两个面各用各的自然单位，服务层做换算。
 	UpdateAutoInstallHours int `json:"updateAutoInstallHours"`
+
+	// 局域网客户端下载页（[download_page] 段）。
+	//
+	// 端口也要回到前端：实际监听可能因占用回退到相邻端口，
+	// 而「别人要输哪个地址」必须照实际生效的那个显示。
+	DownloadPageEnabled bool `json:"downloadPageEnabled"`
+	DownloadPagePort    int  `json:"downloadPagePort"`
+
+	// 服务端增强（[server] 段，C-08）。
+	//
+	// Token 刻意【不在这里】：凭据走 SWARMLINK_SERVER_TOKEN 环境变量，
+	// 既不回显给前端，也不写进 config.toml（便携模式会随盘带走）。
+	ServerEnabled       bool     `json:"serverEnabled"`
+	ServerAddr          string   `json:"serverAddr"`
+	ServerAutoDiscover  bool     `json:"serverAutoDiscover"`
+	ServerDiscoverAddrs []string `json:"serverDiscoverAddrs"`
+	ServerIntervalSec   int      `json:"serverIntervalSec"`
+	ServerTLS           bool     `json:"serverTLS"`
+	// ServerFingerprint 是「固定的服务端指纹」（C-10）：非空时只连这台。
+	ServerFingerprint string `json:"serverFingerprint"`
+}
+
+// ServerStatusDTO 是服务端增强的当前状态（设置页「服务端」区块用）。
+//
+// 策略字段平铺而不是嵌套：前端只做展示与禁用判断，嵌一层对象
+// 会让 Wails 绑定生成多一层类型，收益为零。
+type ServerStatusDTO struct {
+	State       string `json:"state"`
+	Detail      string `json:"detail"`
+	Addr        string `json:"addr"`
+	Name        string `json:"name"`
+	Fingerprint string `json:"fingerprint"`
+	Edition     string `json:"edition"`
+	// PolicyKnown 表示服务端确实下发过策略；false 时下面的策略字段全是零值。
+	PolicyKnown bool `json:"policyKnown"`
+
+	MaxFileSize          int64 `json:"maxFileSize"`
+	ContentQuotaBytes    int64 `json:"contentQuotaBytes"`
+	InfoItemLimit        int   `json:"infoItemLimit"`
+	MessageRetentionDays int   `json:"messageRetentionDays"`
+	PresenceIntervalSec  int   `json:"presenceIntervalSec"`
+	RelayEnabled         bool  `json:"relayEnabled"`
+	RequireTLS           bool  `json:"requireTls"`
+	AllowAnonymous       bool  `json:"allowAnonymous"`
+
+	LicenseEdition   string `json:"licenseEdition"`
+	LicenseValid     bool   `json:"licenseValid"`
+	LicenseTrial     bool   `json:"licenseTrial"`
+	LicenseExpiresAt int64  `json:"licenseExpiresAt"`
+}
+
+// TokenStateDTO 报告服务端令牌的来源（不泄露内容本身）。
+//
+// 分来源是必要的：用户看到的「已配置」必须知道是哪来的 ——
+// 系统凭据、环境变量还是配置文件，而「清除」只该清系统凭据里那一份。
+type TokenStateDTO struct {
+	// Stored 表示系统凭据里存着一份（用户在设置页录入的）。
+	Stored bool `json:"stored"`
+	// EnvSet 表示环境变量里有一份（部署者用 SWARMLINK_SERVER_TOKEN 注入的）。
+	EnvSet bool `json:"envSet"`
+}
+
+// QuotaDTO 是内容托管的配额用量。
+type QuotaDTO struct {
+	Used      int64 `json:"used"`
+	Quota     int64 `json:"quota"`
+	RefCount  int   `json:"refCount"`
+	BlobCount int   `json:"blobCount"`
 }
 
 // ScreenshotDTO 是一张抓到的屏幕截图。
@@ -540,6 +648,26 @@ type UpdateStateDTO struct {
 	LogPath string `json:"logPath"`
 }
 
+// DownloadPageDTO 是「局域网客户端下载页」的状态快照。
+//
+// 为什么地址是一组而不是一个：一台机器同时接办公网与设备网是常态，
+// 别人能打开的那个地址只有他们自己知道，因此把候选都列出来。
+type DownloadPageDTO struct {
+	// Enabled 是配置里的开关；Running 是「此刻真的在监听」。
+	// 两者分开才能表达「开了但端口被占」这种状态。
+	Enabled bool     `json:"enabled"`
+	Running bool     `json:"running"`
+	Port    int      `json:"port"`
+	URLs    []string `json:"urls"`
+	// Version / FileName / Size / SHA256 描述当前可分发的安装包；
+	// Version 为空表示本机没有包（页面会提示怎么让它有）。
+	Version  string `json:"version"`
+	FileName string `json:"fileName"`
+	Size     int64  `json:"size"`
+	SHA256   string `json:"sha256"`
+	Error    string `json:"error"`
+}
+
 // BackgroundDTO 是自定义背景图的当前状态。
 //
 // DataURL 用 data: URL 而不是文件路径：WebView 里从 wails:// 源直接引用
@@ -580,12 +708,15 @@ type SeedTestDTO struct {
 // Detail 字段是【给人读的结论】而不是错误码：这两条前提只有部署者能修
 // （改网段规划 / 开三层路由），软件侧无能为力，因此必须说清「怎么修」。
 type SelfCheckDTO struct {
-	Performed bool      `json:"performed"`
-	SeedCount int       `json:"seedCount"`
-	Learned   int       `json:"learned"`
-	P1OK      bool      `json:"p1OK"`
-	P1Detail  string    `json:"p1Detail"`
-	P2Overlap bool      `json:"p2Overlap"`
-	P2Detail  string    `json:"p2Detail"`
-	Seeds     []SeedDTO `json:"seeds"`
+	Performed bool   `json:"performed"`
+	SeedCount int    `json:"seedCount"`
+	Learned   int    `json:"learned"`
+	P1OK      bool   `json:"p1OK"`
+	P1Detail  string `json:"p1Detail"`
+	P2Overlap bool   `json:"p2Overlap"`
+	P2Detail  string `json:"p2Detail"`
+	// P3 是服务端增强的可达性/指纹（C-08）。
+	P3OK     bool      `json:"p3OK"`
+	P3Detail string    `json:"p3Detail"`
+	Seeds    []SeedDTO `json:"seeds"`
 }

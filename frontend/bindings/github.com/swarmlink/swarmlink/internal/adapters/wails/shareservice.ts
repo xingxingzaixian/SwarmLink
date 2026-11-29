@@ -39,6 +39,23 @@ export function Download(shareID: string, paths: string[] | null): $CancellableP
 }
 
 /**
+ * HostFile 把一个文件的内容托管到服务端（C-03）。
+ * 
+ * 同步执行：大文件可能要等较久，但结论（成功 / 配额不足 / 未授权）
+ * 必须直接回到调用方 —— 异步 + 只进日志的结果就是「点了没反应」。
+ */
+export function HostFile(shareID: string, path: string): $CancellablePromise<$models.HostingResultDTO> {
+    return $Call.ByID(742430795, shareID, path);
+}
+
+/**
+ * HostingUsage 返回内容托管的配额用量（界面用来提示「还能托管多少」）。
+ */
+export function HostingUsage(): $CancellablePromise<$models.HostingUsageDTO> {
+    return $Call.ByID(1781616146);
+}
+
+/**
  * List 返回共享清单：本机发布的在前，他人发布的在后。
  * 
  * 两个分组一次返回而不是分两个方法：界面同一屏要展示它们，分两次调用
@@ -76,6 +93,13 @@ export function Refresh(shareID: string): $CancellablePromise<$models.ShareDTO> 
  */
 export function SetVisibility(shareID: string, visType: string, allowed: string[] | null): $CancellablePromise<$models.ShareDTO> {
     return $Call.ByID(2918884905, shareID, visType, allowed);
+}
+
+/**
+ * UnhostFile 取消托管并释放配额。
+ */
+export function UnhostFile(shareID: string, path: string): $CancellablePromise<void> {
+    return $Call.ByID(3295180304, shareID, path);
 }
 
 /**

@@ -193,6 +193,16 @@ function resumeText(j: TransferJob): string {
             >
               {{ resumeText(j) }}
             </span>
+            <!-- 经服务器转发（C-06）：必须让用户看见这条不是点对点的 ——
+                 它会占用服务器带宽、有限速。与「续传」标记同一个位置，
+                 两者不会同时出现（续传是本机状态，中继是链路状态）。 -->
+            <span
+              v-if="j.viaRelay"
+              class="tag"
+              title="这次传输经服务端转发：占用服务器带宽，且受服务端限速"
+            >
+              经服务器
+            </span>
           </div>
 
           <div class="bottom">

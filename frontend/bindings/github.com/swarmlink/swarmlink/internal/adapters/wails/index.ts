@@ -3,11 +3,13 @@
 
 import * as AppearanceService from "./appearanceservice.js";
 import * as ChatService from "./chatservice.js";
+import * as DownloadPageService from "./downloadpageservice.js";
 import * as GroupService from "./groupservice.js";
 import * as NotifyService from "./notifyservice.js";
 import * as PeerService from "./peerservice.js";
 import * as ScreenshotService from "./screenshotservice.js";
 import * as SearchService from "./searchservice.js";
+import * as ServerService from "./serverservice.js";
 import * as SettingsService from "./settingsservice.js";
 import * as ShareService from "./shareservice.js";
 import * as ShortcutService from "./shortcutservice.js";
@@ -16,11 +18,13 @@ import * as UpdateService from "./updateservice.js";
 export {
     AppearanceService,
     ChatService,
+    DownloadPageService,
     GroupService,
     NotifyService,
     PeerService,
     ScreenshotService,
     SearchService,
+    ServerService,
     SettingsService,
     ShareService,
     ShortcutService,
@@ -32,19 +36,24 @@ export type {
     BackgroundDTO,
     ConversationDTO,
     DiagnosticsDTO,
+    DownloadPageDTO,
     FolderDTO,
     GroupDTO,
     GroupMemberDTO,
+    HostingResultDTO,
+    HostingUsageDTO,
     MessageDTO,
     OverlayDisplayDTO,
     OverlayImageDTO,
     OverlaySessionDTO,
     PeerDTO,
     PinImageDTO,
+    QuotaDTO,
     SeedDTO,
     SeedTestDTO,
     SelfCheckDTO,
     SelfDTO,
+    ServerStatusDTO,
     SettingsDTO,
     ShareDTO,
     ShareDownloadDTO,
@@ -52,6 +61,7 @@ export type {
     ShareVisibilityDTO,
     ShortcutResultDTO,
     ShortcutsDTO,
+    TokenStateDTO,
     TransferDTO,
     UpdatePeerDTO,
     UpdateStateDTO

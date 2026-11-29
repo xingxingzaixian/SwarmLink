@@ -15,6 +15,7 @@ import ContactPanel from './components/ContactPanel.vue'
 import SidePanel from './components/SidePanel.vue'
 import TransferQueueBar from './components/TransferQueueBar.vue'
 import UpdatePrompt from './components/UpdatePrompt.vue'
+import ClosePrompt from './components/ClosePrompt.vue'
 import SearchPanel from './views/SearchPanel.vue'
 import SettingsDialog from './views/SettingsDialog.vue'
 import ShareDialog from './views/ShareDialog.vue'
@@ -135,6 +136,9 @@ onUnmounted(() => {
   <!-- 更新确认框与其它弹层【并列】而不是二选一：它由后端状态驱动（下载完成），
        而不是由 ui.panel 驱动；用户正在设置页里也可能收到它。 -->
   <UpdatePrompt />
+
+  <!-- 关闭询问：由窗口关闭钩子经事件驱动，同样与 ui.panel 无关。 -->
+  <ClosePrompt />
 
   <!-- 快捷键一览（Ctrl+/）：随时可开、Esc 即走，因此与弹层并列。 -->
   <ShortcutsHelp />

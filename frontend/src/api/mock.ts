@@ -12,15 +12,21 @@ import type {
   Peer,
   Self,
   SelfCheck,
+  ServerQuota,
+  ServerStatus,
   Settings,
   Share,
   ShareDownload,
   Background,
   ShareItem,
   SwarmApi,
+  TokenState,
   TransferJob,
   UpdateState
 } from './types'
+
+/** mock 的令牌状态（模拟系统凭据里存了一份）。 */
+let mockToken = ''
 
 /**
  * 「消息 + 写入序号」：搜索与跳转窗口的排序条目。
@@ -326,11 +332,20 @@ export function createMockApi(): SwarmApi {
     requireAuth: true,
     encryption: 'off',
     notifySound: true,
-    notifyMinimizeToTray: true,
+    notifyMinimizeToTray: false,
     autoStart: false,
     updateEnabled: true,
     updateMode: 'prompt',
-    updateAutoInstallHours: 4
+    updateAutoInstallHours: 4,
+    downloadPageEnabled: true,
+    downloadPagePort: 39080,
+    serverEnabled: true,
+    serverAddr: '192.168.1.50:2426',
+    serverAutoDiscover: true,
+    serverDiscoverAddrs: [],
+    serverIntervalSec: 20,
+    serverTLS: false,
+    serverFingerprint: ''
   }
 
   // 种子 192.168.2.x 在 mock 里恒为失败：状态灯必须能演示出
@@ -694,6 +709,7 @@ export function createMockApi(): SwarmApi {
       mine: true,
       rootPath: 'D:\\共享\\周报模板',
       online: true,
+      hosted: false,
       downloadable: false,
       createdAt: now - 3600_000,
       updatedAt: now - 3600_000
@@ -709,6 +725,7 @@ export function createMockApi(): SwarmApi {
       visibilityText: '全部',
       mine: false,
       online: true,
+      hosted: false,
       downloadable: true,
       createdAt: 0,
       updatedAt: 0
@@ -724,6 +741,7 @@ export function createMockApi(): SwarmApi {
       visibilityText: '指定人(1)',
       mine: false,
       online: false,
+      hosted: true,
       downloadable: false,
       createdAt: 0,
       updatedAt: 0
@@ -735,6 +753,9 @@ export function createMockApi(): SwarmApi {
     [MY_SHARE, MY_ITEMS],
     [ALICE_SHARE, ALICE_ITEMS]
   ])
+
+  /** 内容托管的模拟用量（走查时点「托管」能看到数字变化）。 */
+  let mockHostingUsed = 0
 
   /** 取某条共享的清单（bob 那条故意没有 —— 它离线，浏览就该失败）。 */
   function itemsOf(shareId: string): ShareItem[] {
@@ -1023,8 +1044,55 @@ export function createMockApi(): SwarmApi {
             : `已通过种子探通并拉取到 ${learned} 条跨网段目录`,
         p2Overlap: false,
         p2Detail: n === 0 ? '' : '未观察到地址段重叠的迹象',
+        // mock 里让服务端这条路是「通」的：设置页的已连接样式才有得看。
+        p3OK: settings.serverEnabled,
+        p3Detail: settings.serverEnabled
+          ? '已连接 蜂群增强服务（指纹 3f9a…c1）'
+          : '服务端增强已关闭',
         seeds: [...diagnostics.seedDetails]
       }
+    },
+
+    async serverStatus(): Promise<ServerStatus> {
+      const on = settings.serverEnabled
+      return {
+        state: on ? 'connected' : 'disabled',
+        detail: on ? '已连接' : '服务端增强已关闭',
+        addr: settings.serverAddr || '192.168.1.50:2426',
+        name: on ? '蜂群增强服务' : '',
+        fingerprint: on ? '3f9a7c21b48d0e56f0a1d9c3b7e28461' : '',
+        edition: on ? 'enterprise' : '',
+        policyKnown: on,
+        maxFileSize: on ? 2 * 1024 * 1024 * 1024 : 0,
+        contentQuotaBytes: on ? 20 * 1024 * 1024 * 1024 : 0,
+        infoItemLimit: on ? 2000 : 0,
+        messageRetentionDays: on ? 30 : 0,
+        presenceIntervalSec: on ? 20 : 0,
+        relayEnabled: false,
+        requireTls: false,
+        allowAnonymous: true,
+        licenseEdition: on ? '企业版' : '',
+        licenseValid: on,
+        licenseTrial: false,
+        licenseExpiresAt: on ? Date.now() + 300 * 24 * 3600_000 : 0
+      }
+    },
+
+    async serverUsage(): Promise<ServerQuota> {
+      // 3.2 / 20 GB：既看得出有进度，又不至于让人以为快满了。
+      return { used: 3.2 * 1024 * 1024 * 1024, quota: 20 * 1024 * 1024 * 1024, refCount: 12, blobCount: 9 }
+    },
+
+    async setServerToken(token: string): Promise<void> {
+      mockToken = token
+    },
+
+    async clearServerToken(): Promise<void> {
+      mockToken = ''
+    },
+
+    async serverTokenState(): Promise<TokenState> {
+      return { stored: mockToken !== '', envSet: false }
     },
 
     async testSeed(addr) {
@@ -1420,6 +1488,7 @@ export function createMockApi(): SwarmApi {
         mine: true,
         rootPath,
         online: true,
+        hosted: false,
         downloadable: false,
         createdAt: Date.now(),
         updatedAt: Date.now()
@@ -1479,6 +1548,34 @@ export function createMockApi(): SwarmApi {
       return simulateShareDownload(s.ownerId, s.name, picked)
     },
 
+    // 内容托管（C-03）：mock 只维护「哪些条目已托管」与一份假用量。
+    async shareHost(shareId, path) {
+      const s = shares.find((x) => x.shareId === shareId)
+      if (!s) throw new Error('share: 找不到这条共享')
+      if (!s.mine) throw new Error('share: 只能托管自己发布的共享')
+      const it = (shareItems.get(shareId) ?? []).find((i) => i.path === path)
+      if (!it) throw new Error('share: 共享索引中没有该文件，请先刷新索引')
+      if (it.isDir) throw new Error('share: 目录不能直接托管，请选择文件')
+      const dedup = !!it.hosted
+      it.hosted = true
+      if (!dedup) mockHostingUsed += it.size
+      return { shareId, path, hash: `mock-${path}`, size: it.size, dedup }
+    },
+    async shareUnhost(shareId, path) {
+      const it = (shareItems.get(shareId) ?? []).find((i) => i.path === path)
+      if (!it || !it.hosted) return
+      it.hosted = false
+      mockHostingUsed = Math.max(0, mockHostingUsed - it.size)
+    },
+    async hostingUsage() {
+      return {
+        used: mockHostingUsed,
+        quota: 10 * 1024 * 1024 * 1024,
+        refCount: 0,
+        blobCount: 0
+      }
+    },
+
     async getBackground() {
       return cloneAppearance()
     },
@@ -1530,6 +1627,29 @@ export function createMockApi(): SwarmApi {
       Object.assign(mockUpdate, emptyUpdate())
       publishUpdate()
       return snapshotUpdate()
+    },
+
+    // 下载页：mock 给出「页面在跑、有包」的常态，让设置页的地址与按钮
+    // 都能单独走查（真正的页面由 Go 侧的 HTTP 服务渲染，浏览器里没有）。
+    async getDownloadPage() {
+      return {
+        enabled: true,
+        running: true,
+        port: 39080,
+        urls: ['http://192.168.1.20:39080/'],
+        version: '0.1.7',
+        fileName: 'swarmlink-0.1.7-installer.exe',
+        size: 40 * 1024 * 1024,
+        sha256: '9f2c1d4ab6e05c7381a9f6d2b4708ce13d5a92f6b07c4e3182ad6f95c0b7e2d4',
+        error: ''
+      }
+    },
+    async openDownloadPage() {
+      // 浏览器里没有系统浏览器可拉起：什么都不做（按钮只用于走查）。
+    },
+
+    async resolveClose() {
+      // 浏览器预览里没有真实的窗口可关：只让调用链走通。
     },
 
     async diagnostics() {

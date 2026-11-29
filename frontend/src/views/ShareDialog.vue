@@ -41,7 +41,7 @@ import { usePeersStore } from '../stores/peers'
 import { useShareStore } from '../stores/share'
 import { useTransferStore } from '../stores/transfer'
 import { useUiStore } from '../stores/ui'
-import type { Share, ShareItem } from '../api/types'
+import type { HostingUsage, Share, ShareItem } from '../api/types'
 
 const shares = useShareStore()
 const peers = usePeersStore()
@@ -64,6 +64,14 @@ const peerNames = computed<Record<string, string>>(() => {
 const tree = computed(() => buildShareGroups(shares.shares, peerNames.value))
 
 const selected = computed<Share | null>(() => (selectedId.value ? shares.byId(selectedId.value) : null))
+
+/** 下载按钮不可用的原因：托管清单能浏览但不能下载，和「单纯离线」不是一回事。 */
+const downloadHint = computed(() => {
+  const s = selected.value
+  if (!s) return ''
+  if (s.hosted) return '清单来自服务端托管：目录可以浏览，下载需要共享方在线'
+  return '共享方不在线，暂时无法下载'
+})
 
 function toggleGroup(key: string): void {
   collapsed.value = { ...collapsed.value, [key]: !collapsed.value[key] }
@@ -209,10 +217,94 @@ async function refreshNow(): Promise<void> {
       ui.notify(`已刷新「${updated.name}」：${updated.fileCount} 个条目`)
     }
     await loadItems()
+    void loadUsage()
   } catch (e: any) {
     itemsError.value = String(e?.message ?? e)
   } finally {
     busy.value = false
+  }
+}
+
+// ------------------------------------------------------------ 内容托管（C-03）
+
+const hostingBusy = ref(false)
+const hostingUsage = ref<HostingUsage | null>(null)
+
+/** 所选里的文件条目（目录不参与托管：托管是逐文件的动作）。 */
+const checkedFiles = computed(() =>
+  items.value.filter((i) => !i.isDir && checkedSet.value.has(i.path))
+)
+const hostableCount = computed(() => checkedFiles.value.filter((i) => !i.hosted).length)
+const hostedCount = computed(() => checkedFiles.value.filter((i) => i.hosted).length)
+
+/** 用量文案：配额为 0 表示服务端不限，只显示已用。 */
+const usageText = computed(() => {
+  const u = hostingUsage.value
+  if (!u) return ''
+  return u.quota > 0
+    ? `托管用量 ${fileSize(u.used)} / ${fileSize(u.quota)}`
+    : `托管用量 ${fileSize(u.used)}`
+})
+
+async function loadUsage(): Promise<void> {
+  if (!selected.value?.mine) {
+    hostingUsage.value = null
+    return
+  }
+  try {
+    const api = await getApi()
+    hostingUsage.value = await api.hostingUsage()
+  } catch {
+    // 服务端没接入或未授权：不显示用量，也不打扰用户（托管按钮照样能点，
+    // 真正的拒绝会在点下去时给出具体原因）。
+    hostingUsage.value = null
+  }
+}
+
+/**
+ * 托管所选文件。
+ *
+ * 串行上传：服务端一条连接上一个上传会话，并发只会排在适配器的写锁后面，
+ * 而串行还能让失败时清楚地停在第一个出错的文件上。
+ */
+async function hostSelected(): Promise<void> {
+  const s = selected.value
+  if (!s || !s.mine || hostingBusy.value) return
+  const targets = checkedFiles.value.filter((i) => !i.hosted).map((i) => i.path)
+  if (!targets.length) return
+  hostingBusy.value = true
+  try {
+    const api = await getApi()
+    for (const p of targets) {
+      await api.shareHost(s.shareId, p)
+    }
+    await loadItems()
+    await loadUsage()
+  } catch (e: any) {
+    itemsError.value = `托管失败：${String(e?.message ?? e)}`
+  } finally {
+    hostingBusy.value = false
+  }
+}
+
+/** 取消托管并释放服务端配额。 */
+async function unhostSelected(): Promise<void> {
+  const s = selected.value
+  if (!s || !s.mine || hostingBusy.value) return
+  const targets = checkedFiles.value.filter((i) => i.hosted).map((i) => i.path)
+  if (!targets.length) return
+  hostingBusy.value = true
+  try {
+    const api = await getApi()
+    for (const p of targets) {
+      await api.shareUnhost(s.shareId, p)
+    }
+    await loadItems()
+    await loadUsage()
+  } catch (e: any) {
+    itemsError.value = `取消托管失败：${String(e?.message ?? e)}`
+  } finally {
+    hostingBusy.value = false
   }
 }
 
@@ -442,6 +534,10 @@ watch(selectedId, () => {
               <Icon name="folder" :size="14" class="node__icon" />
               <span class="node__name nowrap">{{ s.name }}</span>
               <span class="tag">{{ s.visibilityText }}</span>
+              <!-- 托管标记：清单来自服务端，owner 离线也能点开目录。
+                   不加的话它和「对方在线」的条目看起来一模一样，用户会在
+                   点下载时才被告知对方不在线。 -->
+              <span v-if="s.hosted" class="tag" title="清单来自服务端托管，owner 离线也能浏览目录">托管</span>
               <span class="node__meta mono faint">{{ s.fileCount }} 项</span>
             </button>
             <div v-if="!g.shares.length" class="node-empty faint small">
@@ -483,12 +579,22 @@ watch(selectedId, () => {
 
           <span class="spacer" />
 
+          <button v-if="selected?.mine && checked.length && hostableCount" class="btn btn-soft"
+            :disabled="hostingBusy" :title="'把所选文件的内容上传到服务端，共享方离线时别人也能下载'"
+            @click="hostSelected">
+            <Icon name="upload" :size="14" />{{ hostingBusy ? '托管中…' : `托管所选 (${hostableCount})` }}
+          </button>
+          <button v-if="selected?.mine && checked.length && hostedCount" class="btn btn-soft"
+            :disabled="hostingBusy" title="删除服务端上的内容并释放配额（离线下载将不可用）"
+            @click="unhostSelected">
+            <Icon name="trash" :size="14" />取消托管 ({{ hostedCount }})
+          </button>
           <button v-if="selected?.mine" class="btn btn-soft" :disabled="!selected.rootPath"
             title="在文件管理器中定位（有勾选则定位到最浅的那条，否则打开共享根目录）" @click="revealLocal">
             <Icon name="folder" :size="14" />打开所在目录
           </button>
           <button v-else class="btn btn-primary" :disabled="busy || !checked.length || !selected?.downloadable"
-            :title="selected?.downloadable ? '' : '共享方不在线，暂时无法下载'" @click="downloadSelected">
+            :title="selected?.downloadable ? '' : downloadHint" @click="downloadSelected">
             <Icon name="download" :size="14" />下载所选 ({{ checked.length }})
           </button>
         </div>
@@ -537,6 +643,8 @@ watch(selectedId, () => {
                 <span class="row__name" :title="row.path">{{ row.name }}</span>
                 <!-- 目录行直接给出子树合计：不展开也知道这一包值不值得下。 -->
                 <span v-if="row.isDir" class="row__count faint mono small">{{ row.count }} 项</span>
+                <!-- 已托管 = 内容已在服务端：共享方离线时别人也能下载。 -->
+                <span v-else-if="row.item?.hosted" class="row__count faint mono small" title="内容已托管到服务端，共享方离线时也能下载">已托管</span>
               </span>
               <span class="c-size mono faint">{{ sizeOf(row) }}</span>
               <span class="c-time faint">{{ mtimeOf(row) }}</span>
@@ -550,8 +658,10 @@ watch(selectedId, () => {
           <div class="foot faint small">
             <span>{{ items.length }} 项<template v-if="checked.length">，已选 {{ checked.length }} 项 · {{
               fileSize(checkedSize) }}</template></span>
+            <span v-if="selected.mine && usageText" class="faint small">{{ usageText }}</span>
             <span class="spacer" />
             <span v-if="selected.mine">这是你发布的共享，无需下载</span>
+            <span v-else-if="!selected.online && selected.hosted">共享方离线：目录来自服务端托管，可浏览；下载需对方在线</span>
             <span v-else-if="!selected.online">共享方离线：清单只能浏览，下载会失败</span>
           </div>
         </template>

@@ -78,6 +78,33 @@ export interface DiagnosticsDTO {
 }
 
 /**
+ * DownloadPageDTO 是「局域网客户端下载页」的状态快照。
+ * 
+ * 为什么地址是一组而不是一个：一台机器同时接办公网与设备网是常态，
+ * 别人能打开的那个地址只有他们自己知道，因此把候选都列出来。
+ */
+export interface DownloadPageDTO {
+    /**
+     * Enabled 是配置里的开关；Running 是「此刻真的在监听」。
+     * 两者分开才能表达「开了但端口被占」这种状态。
+     */
+    "enabled": boolean;
+    "running": boolean;
+    "port": number;
+    "urls": string[] | null;
+
+    /**
+     * Version / FileName / Size / SHA256 描述当前可分发的安装包；
+     * Version 为空表示本机没有包（页面会提示怎么让它有）。
+     */
+    "version": string;
+    "fileName": string;
+    "size": number;
+    "sha256": string;
+    "error": string;
+}
+
+/**
  * FolderDTO 是一次文件夹发送的摘要（聊天框那条卡片的数据）。
  * 
  * 数字由【发送端枚举后】给出并随消息投递给对端：接收端自己数会出现
@@ -135,6 +162,31 @@ export interface GroupMemberDTO {
     "admitSeq": number;
     "kickSeq": number;
     "leftSeq": number;
+}
+
+/**
+ * HostingResultDTO 是一次内容托管的结果。
+ */
+export interface HostingResultDTO {
+    "shareId": string;
+    "path": string;
+    "hash": string;
+    "size": number;
+
+    /**
+     * Dedup 表示服务端已有这份内容（秒传），没有真正上传。
+     */
+    "dedup": boolean;
+}
+
+/**
+ * HostingUsageDTO 是内容托管的配额用量。
+ */
+export interface HostingUsageDTO {
+    "used": number;
+    "quota": number;
+    "refCount": number;
+    "blobCount": number;
 }
 
 /**
@@ -289,6 +341,16 @@ export interface PinImageDTO {
 }
 
 /**
+ * QuotaDTO 是内容托管的配额用量。
+ */
+export interface QuotaDTO {
+    "used": number;
+    "quota": number;
+    "refCount": number;
+    "blobCount": number;
+}
+
+/**
  * SeedDTO 是种子状态项（含退避信息）。
  */
 export interface SeedDTO {
@@ -344,6 +406,12 @@ export interface SelfCheckDTO {
     "p1Detail": string;
     "p2Overlap": boolean;
     "p2Detail": string;
+
+    /**
+     * P3 是服务端增强的可达性/指纹（C-08）。
+     */
+    "p3OK": boolean;
+    "p3Detail": string;
     "seeds": SeedDTO[] | null;
 }
 
@@ -356,6 +424,38 @@ export interface SelfDTO {
     "tcpPort": number;
     "udpPort": number;
     "subnet": string;
+}
+
+/**
+ * ServerStatusDTO 是服务端增强的当前状态（设置页「服务端」区块用）。
+ * 
+ * 策略字段平铺而不是嵌套：前端只做展示与禁用判断，嵌一层对象
+ * 会让 Wails 绑定生成多一层类型，收益为零。
+ */
+export interface ServerStatusDTO {
+    "state": string;
+    "detail": string;
+    "addr": string;
+    "name": string;
+    "fingerprint": string;
+    "edition": string;
+
+    /**
+     * PolicyKnown 表示服务端确实下发过策略；false 时下面的策略字段全是零值。
+     */
+    "policyKnown": boolean;
+    "maxFileSize": number;
+    "contentQuotaBytes": number;
+    "infoItemLimit": number;
+    "messageRetentionDays": number;
+    "presenceIntervalSec": number;
+    "relayEnabled": boolean;
+    "requireTls": boolean;
+    "allowAnonymous": boolean;
+    "licenseEdition": string;
+    "licenseValid": boolean;
+    "licenseTrial": boolean;
+    "licenseExpiresAt": number;
 }
 
 /**
@@ -389,6 +489,8 @@ export interface SettingsDTO {
 
     /**
      * 提示行为（设置页与托盘菜单共用同一份配置，两个入口不会不一致）。
+     * NotifyMinimizeToTray 是关闭按钮的【唯一】选项：
+     * 勾选 = 直接收进托盘；不勾选 = 每次关闭都问一句（默认）。
      */
     "notifySound": boolean;
     "notifyMinimizeToTray": boolean;
@@ -409,6 +511,33 @@ export interface SettingsDTO {
      * 对运维更直观 —— 两个面各用各的自然单位，服务层做换算。
      */
     "updateAutoInstallHours": number;
+
+    /**
+     * 局域网客户端下载页（[download_page] 段）。
+     * 
+     * 端口也要回到前端：实际监听可能因占用回退到相邻端口，
+     * 而「别人要输哪个地址」必须照实际生效的那个显示。
+     */
+    "downloadPageEnabled": boolean;
+    "downloadPagePort": number;
+
+    /**
+     * 服务端增强（[server] 段，C-08）。
+     * 
+     * Token 刻意【不在这里】：凭据走 SWARMLINK_SERVER_TOKEN 环境变量，
+     * 既不回显给前端，也不写进 config.toml（便携模式会随盘带走）。
+     */
+    "serverEnabled": boolean;
+    "serverAddr": string;
+    "serverAutoDiscover": boolean;
+    "serverDiscoverAddrs": string[] | null;
+    "serverIntervalSec": number;
+    "serverTLS": boolean;
+
+    /**
+     * ServerFingerprint 是「固定的服务端指纹」（C-10）：非空时只连这台。
+     */
+    "serverFingerprint": string;
 }
 
 /**
@@ -448,6 +577,15 @@ export interface ShareDTO {
     "online": boolean;
 
     /**
+     * Hosted=true 表示这份清单来自【服务端托管索引】（C-02）：
+     * owner 离线时仍能浏览目录，但下载仍需对方上线。
+     * 
+     * 与 Online 是两个维度，不能合并：Hosted && Online 意味着「目录来自
+     * 服务端、但对方此刻恰好可达」，此时下载是可行的。
+     */
+    "hosted": boolean;
+
+    /**
      * Downloadable 是后端算好的「现在点下载会成功吗」。
      * 
      * 必须由后端给结论：它同时取决于 Mine / Online / 可见性，让前端把三个
@@ -476,6 +614,14 @@ export interface ShareItemDTO {
     "size": number;
     "isDir"?: boolean;
     "mtime"?: number;
+
+    /**
+     * Hosted 表示该文件的内容已托管到服务端（C-03）。
+     * 
+     * 判据就是索引里的 sha256：哈希由托管成功后回填，非空即已托管。
+     * 不再额外存一张状态表 —— 两处记录迟早会不一致，而这里只有一处。
+     */
+    "hosted"?: boolean;
 }
 
 /**
@@ -519,6 +665,24 @@ export interface ShortcutsDTO {
 }
 
 /**
+ * TokenStateDTO 报告服务端令牌的来源（不泄露内容本身）。
+ * 
+ * 分来源是必要的：用户看到的「已配置」必须知道是哪来的 ——
+ * 系统凭据、环境变量还是配置文件，而「清除」只该清系统凭据里那一份。
+ */
+export interface TokenStateDTO {
+    /**
+     * Stored 表示系统凭据里存着一份（用户在设置页录入的）。
+     */
+    "stored": boolean;
+
+    /**
+     * EnvSet 表示环境变量里有一份（部署者用 SWARMLINK_SERVER_TOKEN 注入的）。
+     */
+    "envSet": boolean;
+}
+
+/**
  * TransferDTO 是传输任务项。
  */
 export interface TransferDTO {
@@ -556,6 +720,13 @@ export interface TransferDTO {
     "batchId"?: string;
     "relPath"?: string;
     "isDir"?: boolean;
+
+    /**
+     * ViaRelay 表示这条任务走过服务端兜底中继（C-06）。
+     * 界面必须把它与直连区分开：经服务器转发会消耗服务器带宽、有限速，
+     * 用户有权知道这次传输不是点对点的。
+     */
+    "viaRelay"?: boolean;
     "error"?: string;
     "updatedAt": number;
 }

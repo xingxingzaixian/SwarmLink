@@ -30,10 +30,12 @@
  */
 import {
   ChatService,
+  DownloadPageService,
   GroupService,
   NotifyService,
   PeerService,
   SearchService,
+  ServerService,
   SettingsService,
   ShareService,
   ShortcutService,
@@ -44,23 +46,31 @@ import {
 } from '../../bindings/github.com/swarmlink/swarmlink/internal/adapters/wails/index.js'
 import type {
   DiagnosticsDTO,
+  DownloadPageDTO,
   GroupDTO,
+  QuotaDTO,
   SelfCheckDTO,
+  ServerStatusDTO,
   SettingsDTO,
   ShareDTO,
   ShortcutsDTO,
+  TokenStateDTO,
   UpdateStateDTO
 } from '../../bindings/github.com/swarmlink/swarmlink/internal/adapters/wails/models.js'
 
 import type {
   Diagnostics,
   DiscoveryState,
+  DownloadPage,
   Group,
   SelfCheck,
+  ServerQuota,
+  ServerStatus,
   Settings,
   Share,
   ShortcutsSnapshot,
   SwarmApi,
+  TokenState,
   UpdateState
 } from './types'
 
@@ -74,7 +84,8 @@ function toSettings(s: SettingsDTO): Settings {
     ...s,
     allowInterfaces: list(s.allowInterfaces),
     denyInterfaces: list(s.denyInterfaces),
-    seeds: list(s.seeds)
+    seeds: list(s.seeds),
+    serverDiscoverAddrs: list(s.serverDiscoverAddrs)
   }
 }
 
@@ -105,6 +116,18 @@ function toSelfCheck(s: SelfCheckDTO): SelfCheck {
   return { ...s, seeds: list(s.seeds) }
 }
 
+/**
+ * 服务端状态没有空集合字段，但把转换留在这里而不是在组件里 `as`：
+ * 生成类型换成嵌套对象时，只有这一处需要改。
+ */
+function toServerStatus(s: ServerStatusDTO): ServerStatus {
+  return { ...s }
+}
+
+function toServerQuota(q: QuotaDTO): ServerQuota {
+  return { ...q }
+}
+
 function toShare(s: ShareDTO): Share {
   return { ...s, visibility: { ...s.visibility, allowed: list(s.visibility?.allowed) } }
 }
@@ -127,6 +150,10 @@ function toUpdateState(s: UpdateStateDTO): UpdateState {
   return { ...s, higherPeers: list(s.higherPeers) }
 }
 
+function toDownloadPage(s: DownloadPageDTO): DownloadPage {
+  return { ...s, urls: list(s.urls) }
+}
+
 /** 真实后端实现（由 Wails 生成的服务绑定驱动）。 */
 export const realApi: SwarmApi = {
   getSettings: async () => toSettings(await SettingsService.Get()),
@@ -134,6 +161,20 @@ export const realApi: SwarmApi = {
   listInterfaces: async () => list(await SettingsService.ListInterfaces()),
   downloadDir: async () => SettingsService.DownloadDir(),
   runSelfCheck: async () => toSelfCheck(await SettingsService.RunSelfCheck()),
+
+  serverStatus: async () => toServerStatus(await ServerService.Status()),
+  serverUsage: async () => toServerQuota(await ServerService.Usage()),
+
+  setServerToken: async (token: string) => {
+    await ServerService.SetToken(token)
+  },
+  clearServerToken: async () => {
+    await ServerService.ClearToken()
+  },
+  serverTokenState: async (): Promise<TokenState> => {
+    const s: TokenStateDTO = await ServerService.TokenState()
+    return { stored: s.stored, envSet: s.envSet }
+  },
   testSeed: async (addr) => SettingsService.TestSeed(addr),
 
   readShortcuts: async () => toShortcuts(await ShortcutService.Get()),
@@ -228,6 +269,11 @@ export const realApi: SwarmApi = {
     const res = await ShareService.Download(shareId, paths)
     return { ...res, rejected: list(res.rejected) }
   },
+  shareHost: async (shareId, path) => ShareService.HostFile(shareId, path),
+  shareUnhost: async (shareId, path) => {
+    await ShareService.UnhostFile(shareId, path)
+  },
+  hostingUsage: async () => ShareService.HostingUsage(),
 
   getUpdateState: async () => toUpdateState(await UpdateService.GetState()),
   checkUpdateNow: async () => toUpdateState(await UpdateService.CheckNow()),
@@ -235,6 +281,15 @@ export const realApi: SwarmApi = {
   scheduleUpdate: async (atMillis) => toUpdateState(await UpdateService.Schedule(atMillis)),
   snoozeUpdate: async () => toUpdateState(await UpdateService.Snooze()),
   cancelUpdate: async () => toUpdateState(await UpdateService.Cancel()),
+
+  getDownloadPage: async () => toDownloadPage(await DownloadPageService.Status()),
+  openDownloadPage: async () => {
+    await DownloadPageService.Open()
+  },
+
+  resolveClose: async (action) => {
+    await NotifyService.ResolveClose(action)
+  },
 
   beginCapture: async (mode) => {
     // Wails 生成的模型把数组标成可空（Go 侧的 nil slice），

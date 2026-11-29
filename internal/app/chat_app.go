@@ -2,8 +2,10 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/swarmlink/swarmlink/internal/domain/identity"
@@ -32,6 +34,48 @@ type ChatApp struct {
 	// 但群要「按成员」记账（一条 ACK 不等于全员送达）。由组合根接到
 	// GroupApp.HandleGroupAck。nil 时群消息退回旧语义（任一 ACK 即出队）。
 	GroupAck func(from identity.NodeID, msgID string) error
+
+	// server 是服务端托管通道（C-01）：P2P 建连失败或对端离线时，
+	// 把同一条消息交给服务端，等对方上线后按游标补齐。
+	//
+	// nil 表示未接入增强服务端 —— 此时行为与过去完全一致（只走 outbox）。
+	//
+	// 用 SetServer 注入而不是导出字段：组合根在 Start 之后才注入，
+	// 而发送协程随时可能读它 —— 裸字段就是一处数据竞争。
+	serverMu sync.RWMutex
+	server   ports.OfflineMessenger
+	// groupServer 是服务端群消息的落库出口（C-05）。
+	//
+	// 服务端只会有【一个】消息回调（同一条连接、同一个读循环），所以群里
+	// 那部分必须由 ChatApp 转交出去，而不是让 GroupApp 再抢一个 Handler。
+	// nil 时保持 M1 语义：跳过群消息但让游标继续推进。
+	groupServer func(ports.ServerMessage) error
+}
+
+// SetServer 注入服务端托管通道（组合根调用）。
+func (a *ChatApp) SetServer(h ports.OfflineMessenger) {
+	a.serverMu.Lock()
+	a.server = h
+	a.serverMu.Unlock()
+}
+
+// SetGroupServer 注入服务端群消息的落库出口（组合根接到 GroupApp）。
+func (a *ChatApp) SetGroupServer(h func(ports.ServerMessage) error) {
+	a.serverMu.Lock()
+	a.groupServer = h
+	a.serverMu.Unlock()
+}
+
+func (a *ChatApp) serverHost() ports.OfflineMessenger {
+	a.serverMu.RLock()
+	defer a.serverMu.RUnlock()
+	return a.server
+}
+
+func (a *ChatApp) groupServerHost() func(ports.ServerMessage) error {
+	a.serverMu.RLock()
+	defer a.serverMu.RUnlock()
+	return a.groupServer
 }
 
 // NewChatApp 构造单聊应用。
@@ -138,11 +182,107 @@ func (a *ChatApp) send(ctx context.Context, peerID identity.NodeID, content stri
 	}
 	// 异步尝试发送：即使连接失败也不阻塞响应，消息会进入 outbox 重发
 	go func() {
-		if err := a.trySend(context.Background(), peerID, msg); err != nil && a.lg != nil {
+		if err := a.deliver(context.Background(), peerID, msg); err != nil && a.lg != nil {
 			a.lg.Info("chat: initial send deferred to outbox", "msg_id", msg.MsgID, "err", err)
 		}
 	}()
 	return msg, nil
+}
+
+// deliver 按「P2P 优先、服务端兜底」的顺序投递一条单聊消息（C-01）。
+//
+// 顺序是产品要求而不是优化：服务端托管只是增强，P2P 直连才是默认路径
+// （能直连还让消息绕一圈服务器，等于把内网带宽与隐私都交出去）。
+func (a *ChatApp) deliver(ctx context.Context, peerID identity.NodeID, msg message.Message) error {
+	p2pErr := a.trySend(ctx, peerID, msg)
+	if p2pErr == nil {
+		return nil
+	}
+	if srvErr := a.tryServer(ctx, peerID, msg); srvErr != nil {
+		return fmt.Errorf("chat: p2p 失败(%v)，服务端托管也失败: %w", p2pErr, srvErr)
+	}
+	return nil
+}
+
+// tryServer 把一条消息交给服务端托管。
+//
+// 「服务端已托管」等同于发送完成：接收方上线后走的是服务端补齐通道，
+// 不会给本机回 P2P ACK；若不在此时出队，这条消息会在 outbox 里永远重试。
+func (a *ChatApp) tryServer(ctx context.Context, peerID identity.NodeID, msg message.Message) error {
+	srv := a.serverHost()
+	if srv == nil {
+		return errors.New("chat: 未接入服务端增强")
+	}
+	if !srv.Connected() {
+		return errors.New("chat: 服务端未连接")
+	}
+	res, err := srv.SendOffline(ctx, ports.ServerMessage{
+		MsgID:       msg.MsgID,
+		ConvID:      msg.ConvID,
+		SenderID:    a.self.String(),
+		RecipientID: peerID.String(),
+		Content:     msg.Content,
+		MsgType:     string(msg.MsgType),
+		FileID:      msg.FileID,
+		SentAt:      msg.SentAt.UnixMilli(),
+	})
+	if err != nil {
+		return err
+	}
+	if !res.OK {
+		return fmt.Errorf("chat: 服务端拒绝托管: %s", res.Reason)
+	}
+	if !res.Stored && !res.Delivered {
+		return errors.New("chat: 服务端既未托管也未投递")
+	}
+	if err := a.store.Deliver(msg.MsgID); err != nil {
+		return err
+	}
+	if a.bus != nil {
+		a.bus.Publish(eventbus.TopicChatDelivered, protocol.ChatAck{MsgID: msg.MsgID})
+	}
+	return nil
+}
+
+// HandleServerMessage 落库一条服务端托管的入站消息（C-01）。
+//
+// 幂等：按 msg_id AppendIfAbsent，重复下发（实时推送 + 同步补齐、
+// 或重连后重放）只会展示一次。
+func (a *ChatApp) HandleServerMessage(sm ports.ServerMessage) error {
+	if sm.MsgID == "" {
+		return nil
+	}
+	if sm.GroupID != "" {
+		// 群消息交给 GroupApp：它认识群名册，能校验发送者资格并按 group_id 落库。
+		// 未接入时仍返回 nil 让游标继续推进 —— 报错会让同步卡在同一条上反复拉取。
+		if h := a.groupServerHost(); h != nil {
+			return h(sm)
+		}
+		if a.lg != nil {
+			a.lg.Debug("chat: 未接入群消息处理器，跳过服务端群消息",
+				"msg_id", sm.MsgID, "group_id", sm.GroupID)
+		}
+		return nil
+	}
+	senderID, err := identity.ParseNodeID(sm.SenderID)
+	if err != nil {
+		// 跳过而不是报错：一条坏消息不能把整条同步链路卡在同一个游标上
+		// （报错会让适配器原地重试，而服务端每次都会把同一条再发一遍）。
+		if a.lg != nil {
+			a.lg.Warn("chat: 服务端消息的发送方非法，已跳过", "msg_id", sm.MsgID, "sender", sm.SenderID)
+		}
+		return nil
+	}
+	_, err = a.storeInbound(protocol.Chat{
+		MsgID:    sm.MsgID,
+		ConvID:   sm.ConvID,
+		SenderID: sm.SenderID,
+		Content:  sm.Content,
+		MsgType:  sm.MsgType,
+		FileID:   sm.FileID,
+		SentAt:   sm.SentAt,
+	}, senderID)
+	return err
 }
 
 // ClearConversation 记录会话的清空点：早于它的消息不再出现在聊天区。
@@ -224,6 +364,22 @@ func (a *ChatApp) HandleChat(sess ports.Session, f protocol.Frame) error {
 			senderID = id
 		}
 	}
+	if _, err := a.storeInbound(c, senderID); err != nil {
+		return err
+	}
+
+	// 关键：重复消息【也必须回 ACK】，否则发送方永远收不到确认、无限重发。
+	return a.sendAck(sess, c.MsgID)
+}
+
+// storeInbound 把一条入站消息规范化为领域消息并幂等落库。
+//
+// P2P 与「服务端托管」两条入口共用它：规范化（对称 conv_id、图片清洗）
+// 只要出现一处分叉，同一条消息就会因为来路不同而落成两种样子。
+//
+// 返回 inserted=false 有两种含义，调用方都不需要区分：消息已存在（重放），
+// 或消息内容不合法被丢弃（坏图片）。两者都应视为「已处理」，继续推进游标。
+func (a *ChatApp) storeInbound(c protocol.Chat, senderID identity.NodeID) (bool, error) {
 	// 单聊 conv_id 必须由双方【对称】算出：
 	// 既不能直接用对端发来的 c.ConvID（可能是它自己视角的 ID），
 	// 也不能用对端 NodeID 本身 —— 否则两端会各存半条会话。
@@ -243,7 +399,7 @@ func (a *ChatApp) HandleChat(sess ports.Session, f protocol.Frame) error {
 		if !ok {
 			// 坏消息的处置：不落库、不通知 UI，但【照常回 ACK】。
 			// 不回 ACK 会让发送方按 outbox 策略无限重发同一条垃圾消息。
-			return a.sendAck(sess, c.MsgID)
+			return false, nil
 		}
 		content = sanitized
 	}
@@ -264,15 +420,13 @@ func (a *ChatApp) HandleChat(sess ports.Session, f protocol.Frame) error {
 
 	inserted, err := a.store.AppendIfAbsent(m)
 	if err != nil {
-		return fmt.Errorf("chat: persist inbound: %w", err)
+		return false, fmt.Errorf("chat: persist inbound: %w", err)
 	}
 	// 只有「首次插入」才通知 UI；重复消息不重复展示。
 	if inserted && a.bus != nil {
 		a.bus.Publish(eventbus.TopicChatReceived, m)
 	}
-
-	// 关键：重复消息【也必须回 ACK】，否则发送方永远收不到确认、无限重发。
-	return a.sendAck(sess, c.MsgID)
+	return inserted, nil
 }
 
 // maxImageEdge 是接收侧允许声明的最大边长。
@@ -367,7 +521,7 @@ func (a *ChatApp) SweepOutbox(ctx context.Context) {
 			// 群消息的 conv_id 是 group_id，由 GroupApp 负责重发。
 			continue
 		}
-		if err := a.trySend(ctx, peerID, msg); err != nil {
+		if err := a.deliver(ctx, peerID, msg); err != nil {
 			_ = a.store.BumpAttempt(e.MsgID, now.Add(backoff(e.Attempts+1, a.BaseBackoff, a.MaxBackoff)))
 			continue
 		}
@@ -396,7 +550,7 @@ func (a *ChatApp) FlushTo(ctx context.Context, peerID identity.NodeID) {
 		if !ok {
 			continue
 		}
-		if err := a.trySend(ctx, peerID, msg); err != nil && a.lg != nil {
+		if err := a.deliver(ctx, peerID, msg); err != nil && a.lg != nil {
 			a.lg.Debug("chat: flush deferred", "msg_id", msg.MsgID, "err", err)
 		}
 	}

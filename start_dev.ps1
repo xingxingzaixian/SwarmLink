@@ -62,7 +62,7 @@ if ($missing.Count -gt 0) {
 	Write-Fail ''
 	Write-Fail "[启动失败] 缺少必需命令：$($missing -join ', ')"
 	Write-Host '  go      https://go.dev/dl/'
-	Write-Host '  npm     https://nodejs.org/  Node 20 或更高，npm 随 Node 一起安装'
+	Write-Host '  npm     https://nodejs.org/  Node 24 或更高（见 frontend/.nvmrc），npm 随 Node 一起安装'
 	if ($want) { Write-Host "  wails3  go install github.com/wailsapp/wails/v3/cmd/wails3@$want" }
 	Read-Host '按回车键退出'
 	exit 1

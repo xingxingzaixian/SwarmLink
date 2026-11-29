@@ -255,9 +255,44 @@ func (d *DiscoveryApp) HandlePeerListResp(sess ports.Session, f protocol.Frame) 
 	if err := protocol.DecodeJSON(f.Payload, &resp); err != nil {
 		return err
 	}
+	d.mergeEntries(resp.Entries, peer.SourceSeed)
+	return nil
+}
 
+// MergeServerPeers 把服务端目录合并进本地目录（C-09）。
+//
+// 服务端目录是【第三方转述】：它只说明「这台机器上报过、现在大概在线」，
+// 没有签名也没有公钥。因此来源标成 gossip（不计入「同网段邻居」，
+// 那个计数只认广播/组播这种能从本地链路拿到的证据），
+// 状态是 discovered —— 能不能联系上仍然要靠正常握手验签。
+//
+// 返回实际写入的条数，便于日志与测试。
+func (d *DiscoveryApp) MergeServerPeers(peers []ports.ServerPeer) int {
+	entries := make([]protocol.PeerListEntry, 0, len(peers))
+	for _, p := range peers {
+		if p.ClientID == "" {
+			continue
+		}
+		entries = append(entries, protocol.PeerListEntry{
+			NodeID:      p.ClientID,
+			DisplayName: p.Nickname,
+			Addr:        p.Addr,
+			// 服务端给的是应用版本，正好落在「转述来的版本」这一栏：
+			// 它只用于候选排序，真值仍以会话内 UPDATE_INFO_RESP 为准。
+			AppVersion: p.Version,
+		})
+	}
+	return d.mergeEntries(entries, peer.SourceGossip)
+}
+
+// mergeEntries 是目录合并的唯一实现（P2P 目录与服务端目录共用）。
+//
+// source 决定这条记录算「怎么发现的」：种子学来的与服务端转述来的
+// 都不是本地链路上的证据，所以都不能计入「同网段邻居」。
+func (d *DiscoveryApp) mergeEntries(entries []protocol.PeerListEntry, source string) int {
 	now := d.clk.Now()
-	for _, e := range resp.Entries {
+	written := 0
+	for _, e := range entries {
 		id, err := identity.ParseNodeID(e.NodeID)
 		if err != nil || id == d.self {
 			continue
@@ -282,7 +317,7 @@ func (d *DiscoveryApp) HandlePeerListResp(sess ports.Session, f protocol.Frame) 
 			ProtoVer:    e.ProtoVer,
 			LastSeen:    now,
 			State:       peer.StateDiscovered,
-			Source:      peer.SourceSeed,
+			Source:      source,
 			// 转述来的摘要照单全收（与其它字段同一条路径）：
 			// 它只用于展示「去哪儿问」，真伪由共享方在收到请求时校验。
 			Shares: share.NormalizeSummaries(e.Shares),
@@ -297,11 +332,12 @@ func (d *DiscoveryApp) HandlePeerListResp(sess ports.Session, f protocol.Frame) 
 		if err := d.dir.Upsert(p); err != nil {
 			continue
 		}
+		written++
 		if d.bus != nil {
 			d.bus.Publish(eventbus.TopicPeerDiscovered, p)
 		}
 	}
-	return nil
+	return written
 }
 
 func (d *DiscoveryApp) sendListResp(sess ports.Session, resp protocol.PeerListRespWire) error {

@@ -114,3 +114,81 @@ func TestUpdateInstallerName(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+// 文件名与版本号必须能互相反解：下载页要靠它证明「给出的是哪一版」。
+func TestParseInstallerName(t *testing.T) {
+	v, ok := parseInstallerName(UpdateInstallerName("1.2.3"))
+	if !ok || v != "1.2.3" {
+		t.Fatalf("反解 = %q, %v；期望 1.2.3, true", v, ok)
+	}
+	bad := []string{
+		"",
+		"swarmlink-installer" + UpdateInstallExt(),
+		"swarmlink-xx-installer" + UpdateInstallExt(),
+		"swarmlink-1.2.3.zip",
+		"other-1.2.3-installer" + UpdateInstallExt(),
+	}
+	for _, name := range bad {
+		if v, ok := parseInstallerName(name); ok {
+			t.Errorf("%q 不该被识别为安装包（得到 %q）", name, v)
+		}
+	}
+}
+
+// writeInstaller 在 updates/ 下写一个假的安装包。
+func writeInstaller(t *testing.T, dir, ver string, size int) {
+	t.Helper()
+	updates := filepath.Join(dir, "updates")
+	if err := os.MkdirAll(updates, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(updates, UpdateInstallerName(ver)), make([]byte, size), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// 下载页优先分发「与当前运行版本一致」的包：它与局域网更新用的是同一份货。
+func TestLocalInstallerPrefersCurrentVersion(t *testing.T) {
+	dir := t.TempDir()
+	writeInstaller(t, dir, version.Version, 128)
+	writeInstaller(t, dir, "1.0.0", 64)
+
+	pkg, ok := newTestUpdateApp(t, dir).LocalInstaller()
+	if !ok {
+		t.Fatal("updates/ 里有包时应当可分发")
+	}
+	if pkg.Version != version.Version {
+		t.Fatalf("version=%q，期望优先当前版本 %q", pkg.Version, version.Version)
+	}
+	if pkg.Size != 128 {
+		t.Fatalf("size=%d want 128", pkg.Size)
+	}
+	if len(pkg.SHA256) != 64 {
+		t.Fatalf("sha256 长度 = %d，期望 64", len(pkg.SHA256))
+	}
+	if pkg.FileName != UpdateInstallerName(version.Version) {
+		t.Fatalf("fileName=%q", pkg.FileName)
+	}
+}
+
+// 没有当前版本的包时退到版本最高的那个：刚手工升级过的机器仍能给别人装。
+func TestLocalInstallerFallsBackToHighestCached(t *testing.T) {
+	dir := t.TempDir()
+	writeInstaller(t, dir, "1.0.0", 64)
+	writeInstaller(t, dir, "1.5.0", 96)
+
+	pkg, ok := newTestUpdateApp(t, dir).LocalInstaller()
+	if !ok {
+		t.Fatal("应当退回到最新的缓存包")
+	}
+	if pkg.Version != "1.5.0" {
+		t.Fatalf("version=%q want 1.5.0", pkg.Version)
+	}
+}
+
+// 目录不存在 / 空目录都必须安静地报告「没有包」，而不是让下载页崩掉。
+func TestLocalInstallerWithoutPackage(t *testing.T) {
+	if _, ok := newTestUpdateApp(t, t.TempDir()).LocalInstaller(); ok {
+		t.Fatal("空目录不该声称有包")
+	}
+}

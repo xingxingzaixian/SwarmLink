@@ -497,6 +497,47 @@ func TestTransferBitmapPersistsAndResumes(t *testing.T) {
 	}
 }
 
+// 兜底中继标记（via_relay，迁移 v11）必须能落库再读回来：
+// 界面要区分「直连」与「经服务器转发」，而它只在落库后才可靠
+// （进程重启后任务仍在队列里）。
+func TestJobViaRelayRoundTrip(t *testing.T) {
+	db, _ := openTest(t)
+	tr := NewTransfers(db)
+	peerID := mkID(9)
+
+	job := transfer.Job{
+		JobID: "j-relay", PeerID: peerID, FileName: "a.bin", FileSize: 10, FileHash: "h",
+		ChunkSize: 512 * 1024, TotalChunks: 1, Direction: transfer.DirectionSend,
+		Status: transfer.StateIdle, ViaRelay: true,
+		CreatedAt: time.Unix(1, 0), UpdatedAt: time.Unix(1, 0),
+	}
+	if err := tr.UpsertJob(job); err != nil {
+		t.Fatal(err)
+	}
+	got, err := tr.GetJob("j-relay")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.ViaRelay {
+		t.Fatal("via_relay 应落库并读回")
+	}
+
+	// 默认值必须是「直连」：历史行没有这一列，语义不能变。
+	plain := job
+	plain.JobID = "j-plain"
+	plain.ViaRelay = false
+	if err := tr.UpsertJob(plain); err != nil {
+		t.Fatal(err)
+	}
+	gotPlain, err := tr.GetJob("j-plain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotPlain.ViaRelay {
+		t.Fatal("未走中继的任务不应被标记")
+	}
+}
+
 // 等待态与退避时间必须能落库再读回来：重启恢复、sweep 是否到点全靠这两列。
 func TestJobWaitingFieldsRoundTrip(t *testing.T) {
 	db, _ := openTest(t)

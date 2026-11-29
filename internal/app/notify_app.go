@@ -56,6 +56,15 @@ const (
 
 	ActHideToTray // 关闭请求 → 隐藏窗口、保持进程
 	ActAllowQuit  // 关闭请求 → 放行退出
+
+	// ActAskClose 关闭请求 → 先问用户「退出还是收进托盘」。
+	//
+	// 只在【没有勾选】「关闭时最小化到托盘」时出现 —— 询问就是那个选项
+	// 未选中时的行为，不需要另一个开关来开启它。
+	// 本层只表达「这个请求不该被静默处理」，弹什么、等多久、怎么退出
+	// 都是组合根的事（那是外壳能力）。托盘建不起来时不会走到这里：
+	// 没有托盘图标还提供「最小化」，等于让窗口凭空消失。
+	ActAskClose
 )
 
 // Act 是一个待执行的动作。
@@ -89,7 +98,8 @@ type NotifyEnv struct {
 
 // NotifySettings 是决策所需的设置快照。
 type NotifySettings struct {
-	Sound          bool
+	Sound bool
+	// MinimizeToTray 为假时，关闭请求变成一次询问（见 ActAskClose）。
 	MinimizeToTray bool
 }
 
@@ -305,12 +315,17 @@ func (n *NotifyApp) OnWindowFocus() []Act {
 // 只读环境与设置、不改内部状态，因此不需要加锁。
 func (n *NotifyApp) OnWindowClose() []Act {
 	e, s := n.env(), n.set()
-	if !s.MinimizeToTray || !e.TrayOK {
-		// 开关关掉，或托盘根本没建起来。后者必须退化为真正退出：
+	if !e.TrayOK {
+		// 托盘根本没建起来。必须退化为真正退出：
 		// 否则用户会遇到「窗口消失、右下角没图标、彻底关不掉」。
 		return []Act{{Kind: ActAllowQuit}}
 	}
-	return []Act{{Kind: ActHideToTray}}
+	// 勾了「关闭时最小化到托盘」= 用户已经表过态，不再打扰。
+	if s.MinimizeToTray {
+		return []Act{{Kind: ActHideToTray}}
+	}
+	// 没勾 = 每次都问一句「退出还是收进托盘」。
+	return []Act{{Kind: ActAskClose}}
 }
 
 // Tick 由组合根的计时器驱动（约 600ms）：窗口隐藏期间交替托盘图标来「闪」。

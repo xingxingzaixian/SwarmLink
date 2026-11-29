@@ -59,6 +59,22 @@ const (
 	//
 	// 载荷：{ args: []string, workingDir: string }
 	EventSecondInstanceLaunched = "second-instance:launched"
+	// EventOpenedWithFile 转发「系统用本应用打开了某个文件」（Wails 文件关联）。
+	//
+	// 与 EventSecondInstanceLaunched 的区别：双击关联文件时 Wails 已经把
+	// 平台差异（Windows 启动参数 / macOS AppleEvent）收敛成这个事件，
+	// 外壳不必再从 args 里猜哪个是路径。
+	// 载荷：{ filename: string }
+	EventOpenedWithFile = "app:opened-with-file"
+	// EventLaunchedWithUrl 转发「系统用自定义 URL 协议唤起了本应用」。
+	// 载荷：{ url: string }
+	EventLaunchedWithUrl = "app:launched-with-url"
+	// EventSystemTheme 转发系统明暗主题变化（Wails 的 ThemeChanged）。
+	//
+	// v3.1.0 修好了 Linux GTK4 从 settings portal 读深色模式并触发该事件，
+	// 因此外壳不必自己监听各平台的主题变更。
+	// 载荷：{ dark: boolean }
+	EventSystemTheme = "app:system-theme"
 	// EventSystemNotifyActivated 表示用户点击了一条系统通知。
 	//
 	// 与 EventFilesDropped 同类：它不是领域事件（点击发生在操作系统侧，
@@ -72,6 +88,25 @@ const (
 	// 主窗口据此把图放进聊天输入框上方的草稿行。
 	// 载荷：ScreenshotDTO。
 	EventScreenshotReady = "screenshot:ready"
+
+	// EventCloseRequested 表示用户点了窗口关闭按钮，需要前端弹一次选择框。
+	//
+	// 为什么这件事要绕到前端：需求是「没人选就按退出处理」，因此需要一个
+	// 带倒计时的选择框；原生 MessageBox 会一直等着，在远程桌面里甚至会把
+	// 关不掉的窗口留在屏幕上。前端有倒计时与统一外观，Go 侧只等一个结论，
+	// 并由它自己的超时兜底（前端卡死也不会漏掉退出）。
+	//
+	// 载荷：{ timeoutMs: number }，前端据此显示倒计时。
+	EventCloseRequested = "app:close-requested"
+)
+
+// 关闭询问的两种结论（与前端约定的字面量）。
+//
+// 只认这两个值：其余输入一律按退出处理 —— 「最小化」必须由用户明确选择，
+// 不能被一个拼错的字符串意外触发（那会让用户以为程序关不掉）。
+const (
+	CloseActionTray = "tray"
+	CloseActionQuit = "quit"
 )
 
 // ProgressThrottle 是进度事件的最小间隔。

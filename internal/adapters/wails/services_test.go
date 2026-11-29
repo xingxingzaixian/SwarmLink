@@ -734,6 +734,27 @@ func TestNotifyServiceWithoutCallbackIsSafe(t *testing.T) {
 	}
 }
 
+// 关闭询问的结论必须原样送到组合根；没有注入时静默成功（超时与点击
+// 撞车会多调一次，重复调用不该变成用户眼前的报错）。
+func TestNotifyServiceResolveClose(t *testing.T) {
+	got := ""
+	svc := &NotifyService{d: Deps{ResolveClose: func(action string) error {
+		got = action
+		return nil
+	}}}
+	if err := svc.ResolveClose(CloseActionTray); err != nil {
+		t.Fatal(err)
+	}
+	if got != CloseActionTray {
+		t.Fatalf("动作 = %q，期望 %q", got, CloseActionTray)
+	}
+
+	silent := &NotifyService{d: Deps{}}
+	if err := silent.ResolveClose(CloseActionQuit); err != nil {
+		t.Fatalf("未注入时应当静默成功：%v", err)
+	}
+}
+
 // 发图片【绝不能】产生传输任务：传输列表只展示文件传输，
 // 图片是消息链路的产物。这条约束一旦破了，用户会在传输列表里
 // 看到一堆自己没发过的图片任务，而界面上没有任何东西能解释它们。

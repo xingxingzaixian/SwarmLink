@@ -34,6 +34,14 @@ const EnvDataDir = "SWARMLINK_DATA_DIR"
 //	SWARMLINK_VAULT_DIR=D:\swarmlink-vault
 const EnvVaultDir = "SWARMLINK_VAULT_DIR"
 
+// EnvServerToken 覆盖上报用的服务端令牌。
+//
+// 令牌不写进 config.toml 的理由：便携模式会把配置随盘带走，明文令牌
+// 等于「拿到 U 盘就能冒充节点」。留空则走服务端的 anonymous 模式。
+//
+//	SWARMLINK_SERVER_TOKEN=xxxx
+const EnvServerToken = "SWARMLINK_SERVER_TOKEN"
+
 // PortableMarker 是可执行文件同目录下的便携模式标记文件（空文件即可）。
 //
 // 存在时数据与程序放在一起，便于拷到 U 盘、或在没写用户目录权限的机器上运行。
@@ -128,14 +136,20 @@ type Config struct {
 
 	// Notify 是提示行为设置。
 	//
-	// 这两个 bool 的默认值是 true，靠 Default() + unmarshal 得到：
-	// Load 先把 Default() 填进去再解析文件，文件里没有 [notify] 段时保留 true。
+	// 默认值靠 Default() + unmarshal 得到：Load 先把 Default() 填进去再解析
+	// 文件，文件里没有 [notify] 段时保留默认值。
 	// 【不要】在 applyDefaults 里用 `if !c.Notify.Sound` 之类的回填 ——
 	// false 是用户的合法选择，那样写会让「关掉开关」重启后自己打开。
 	Notify struct {
 		// Sound 控制新消息 / 传输事件是否发声。
 		Sound bool `toml:"sound"`
-		// MinimizeToTray 为真时，点关闭按钮把窗口收进托盘而不是退出。
+		// MinimizeToTray 是【唯一】的关闭按钮选项：
+		//   - true  ：点关闭直接收进托盘，不打扰用户；
+		//   - false ：每次点关闭都问一句「退出程序 / 最小化到托盘」（默认）。
+		//
+		// 没有第三个「是否询问」的开关：询问就是「没勾这个选项」的默认行为。
+		// 托盘图标建不起来时不会询问（那种情况下「最小化」等于把窗口弄丢），
+		// 直接退出。
 		MinimizeToTray bool `toml:"minimize_to_tray"`
 	} `toml:"notify"`
 
@@ -184,6 +198,48 @@ type Config struct {
 		AutoInstallAfter Duration `toml:"auto_install_after"`
 	} `toml:"update"`
 
+	// DownloadPage 是「局域网客户端下载页」（别人用浏览器打开就能下载安装包）。
+	//
+	// 为什么单独一段而不是复用 [download]：那一段管的是「接收到的文件放哪」，
+	// 与「把安装包发给别人」是两件事，混在一起会让两个设置项的说明都变长。
+	//
+	// Enabled 的默认值是 true（与 Update 同一个取向：产品要求开箱即用），
+	// 因此【不要】在 applyDefaults 里回填 —— false 是用户的合法选择。
+	DownloadPage struct {
+		Enabled bool `toml:"enabled"`
+		// Port 是下载页的监听端口。被占用时会在其后若干端口内自动回退，
+		// 实际生效的地址在设置页显示（别人要照着它输）。
+		Port int `toml:"port"`
+	} `toml:"download_page"`
+
+	// Server 是「服务端增强版」的接入与上报设置（FR-C-01/02）。
+	//
+	// Enabled 默认 true：产品要求「客户端默认开启上报，可关闭」。
+	// 默认值放在 Default() 而不是 applyDefaults —— 与 Notify/Update 同一个陷阱：
+	// false 是用户的合法选择，回填会让「关掉」重启后自己打开。
+	Server struct {
+		Enabled bool `toml:"enabled"`
+		// Addr 是手工指定的服务端地址（host:port）。非空时跳过自动发现。
+		Addr string `toml:"addr"`
+		// AutoDiscover 为真时向 DiscoverAddrs 发送 SWAN 探测。
+		AutoDiscover bool `toml:"auto_discover"`
+		// DiscoverAddrs 默认同时探测本机回环与受限广播：
+		// 前者覆盖「服务端就在本机」，后者覆盖「服务端在局域网内」。
+		DiscoverAddrs []string `toml:"discover_addrs"`
+		// Token 是 token 鉴权凭据；建议改用 SWARMLINK_SERVER_TOKEN 环境变量。
+		Token string `toml:"token"`
+		// Interval 是心跳间隔（上报每 3 个心跳重发一次）。
+		Interval Duration `toml:"interval"`
+		// TLS 为真时用 TLS 连接服务端（内网自签证书不做链校验，身份以指纹为准）。
+		TLS bool `toml:"tls"`
+		// Fingerprint 是「固定的服务端指纹」（C-10）：非空时只接受这个指纹的服务端。
+		//
+		// 指纹是服务端公钥的指纹，也就是它的身份。固定它等于「只认这一台」：
+		// 发现通告与握手应答里的指纹只要对不上就拒绝连接。
+		// 留空 = 接受任何通过签名校验的服务端（内网默认行为）。
+		Fingerprint string `toml:"fingerprint"`
+	} `toml:"server"`
+
 	// Shortcuts 存快捷键的【用户覆盖值】：键是命令 id，值是加速键字符串，
 	// 空串表示「用户主动解绑了这个命令」。
 	//
@@ -201,6 +257,14 @@ type Config struct {
 	// 截屏没有配置项：它是常规功能，两个按钮（保留 / 隐藏本窗口）就是
 	// 全部选择，没有开关、也没有需要记住的状态。
 }
+
+// defaultDownloadPagePort 是局域网下载页的默认端口。
+//
+// 与 downloadsite.DefaultPort 必须一致：config 是适配器，不能 import 另一个
+// 适配器（红线 R2），因此这个数字在这里再写一遍，改的时候两处一起改。
+// 39080 的选择见 downloadsite.DefaultPort 的注释（避开通用端口、P2P 端口区间
+// 与 Windows 动态端口区间）。
+const defaultDownloadPagePort = 39080
 
 // GlobalShortcutDefaults 是【全局热键】的出厂键位。
 //
@@ -268,10 +332,13 @@ func Default() *Config {
 	c.Security.RequireAuth = true // 强烈建议保持 true
 	c.Security.Encryption = "off"
 
-	// 提示默认全开：收进托盘与提示音是「桌面聊天工具的默认预期」，
-	// 让用户先去设置里找开关才能收到消息提醒，是更差的第一印象。
+	// 提示音默认开：让用户先去设置里找开关才能收到消息提醒，是更差的第一印象。
 	c.Notify.Sound = true
-	c.Notify.MinimizeToTray = true
+	// 「关闭时最小化到托盘」默认【不勾选】= 默认询问。
+	//
+	// 首次点关闭就问一句，比「窗口突然消失、托盘里多出一个小图标」更容易理解；
+	// 觉得麻烦的用户勾上它，之后就再也不问了。
+	c.Notify.MinimizeToTray = false
 
 	// 开机自启动默认关闭：避免用户第一次启动就被系统启动吓到
 	c.Startup.AutoStart = false
@@ -288,6 +355,19 @@ func Default() *Config {
 	c.Update.LANEnabled = true
 	c.Update.Mode = "prompt"
 	c.Update.AutoInstallAfter = Duration(4 * time.Hour)
+
+	// 局域网下载页默认开启：新机器要先有客户端才谈得上其它功能，
+	// 而「让同事用浏览器来取」是最省事的第一次分发方式。
+	c.DownloadPage.Enabled = true
+	c.DownloadPage.Port = defaultDownloadPagePort
+
+	// 服务端上报默认开启（FR-C-02）。探测目标覆盖两种最常见部署：
+	// 服务端与本机同机（回环）与同网段（受限广播）。没有服务端时探测
+	// 1.5s 超时后安静退避，不会打断用户任何操作。
+	c.Server.Enabled = true
+	c.Server.AutoDiscover = true
+	c.Server.DiscoverAddrs = []string{"127.0.0.1:9555", "255.255.255.255:9555"}
+	c.Server.Interval = Duration(20 * time.Second)
 
 	return c
 }
@@ -495,6 +575,14 @@ func (c *Config) SeedAddrs() ([]peer.SeedAddr, []error) {
 	return out, errs
 }
 
+// ServerToken 返回上报用的令牌：环境变量优先于配置文件。
+func (c *Config) ServerToken() string {
+	if t := strings.TrimSpace(os.Getenv(EnvServerToken)); t != "" {
+		return t
+	}
+	return strings.TrimSpace(c.Server.Token)
+}
+
 // Validate 校验配置的自洽性。
 func (c *Config) Validate() error {
 	if c.Network.PortFallbackRange < 1 {
@@ -532,6 +620,22 @@ func (c *Config) Validate() error {
 	}
 	if c.Update.AutoInstallAfter < 0 {
 		c.Update.AutoInstallAfter = 0
+	}
+
+	// 下载页端口越界时退回默认值而不是报错：配置文件是手改的，
+	// 一个手滑的端口号不该让客户端起不来。
+	if c.DownloadPage.Port <= 0 || c.DownloadPage.Port > 65535 {
+		c.DownloadPage.Port = defaultDownloadPagePort
+	}
+
+	// 上报间隔过短只会白烧电量：服务端 last_seen 的精度是秒级，
+	// 5s 已经足够「看起来实时」。
+	c.Server.Addr = strings.TrimSpace(c.Server.Addr)
+	if c.Server.Interval <= 0 {
+		c.Server.Interval = Duration(20 * time.Second)
+	}
+	if c.Server.Interval < Duration(5*time.Second) {
+		c.Server.Interval = Duration(5 * time.Second)
 	}
 	return nil
 }
