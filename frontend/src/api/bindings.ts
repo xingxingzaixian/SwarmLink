@@ -236,10 +236,18 @@ export const realApi: SwarmApi = {
   snoozeUpdate: async () => toUpdateState(await UpdateService.Snooze()),
   cancelUpdate: async () => toUpdateState(await UpdateService.Cancel()),
 
-  beginCapture: async (mode) => {
+  beginCapture: async (mode, delaySec = 0) => {
     // Wails 生成的模型把数组标成可空（Go 侧的 nil slice），
     // 这里收口成「不会是 null 的数组」：调用方拿到的 displays 一定是数组。
-    const s = await ScreenshotService.BeginCapture(mode)
+    const s = await ScreenshotService.BeginCapture(mode, delaySec ?? 0)
+    return { displays: s.displays ?? [] }
+  },
+  beginCaptureDisplay: async (mode, displayIndex, delaySec = 0) => {
+    const s = await ScreenshotService.BeginCaptureDisplay(mode, displayIndex, delaySec ?? 0)
+    return { displays: s.displays ?? [] }
+  },
+  beginCaptureFocusedWindow: async (mode, delaySec = 0) => {
+    const s = await ScreenshotService.BeginCaptureFocusedWindow(mode, delaySec ?? 0)
     return { displays: s.displays ?? [] }
   },
   getOverlayImage: async (index) => ScreenshotService.GetOverlayImage(index),
@@ -250,16 +258,34 @@ export const realApi: SwarmApi = {
     await ScreenshotService.FocusOverlay(index)
   },
   commitOverlay: async (dataB64, width, height) => {
-    await ScreenshotService.CommitOverlay(dataB64, width, height)
+    await ScreenshotService.CommitClipboard(dataB64, width, height)
+  },
+  commitClipboard: async (dataB64, width, height) => {
+    await ScreenshotService.CommitClipboard(dataB64, width, height)
+  },
+  commitDraft: async (dataB64, width, height) => {
+    await ScreenshotService.CommitDraft(dataB64, width, height)
   },
   cancelOverlay: async () => {
     await ScreenshotService.CancelOverlay()
+  },
+  beginScroll: async (displayIndex, x, y, w, h) => {
+    await ScreenshotService.BeginScroll(displayIndex, x, y, w, h)
+  },
+  scrollTick: async () => ScreenshotService.ScrollTick(),
+  endScroll: async () => ScreenshotService.EndScroll(),
+  cancelScroll: async () => {
+    await ScreenshotService.CancelScroll()
   },
   saveOverlay: async (dataB64, destPath) => {
     await ScreenshotService.SaveOverlay(dataB64, destPath)
   },
   pinOverlay: async (displayIndex, dataB64, width, height, offX, offY) =>
     ScreenshotService.PinOverlay(displayIndex, dataB64, width, height, offX, offY),
+  pinBytes: async (dataB64, width, height, x, y) =>
+    ScreenshotService.PinBytes(dataB64, width, height, x, y),
+  listClosedPins: async () => (await ScreenshotService.ListClosedPins()) ?? [],
+  restoreClosedPin: async (index) => ScreenshotService.RestoreClosedPin(index),
   getPinImage: async (id) => ScreenshotService.GetPinImage(id),
   closePin: async (id) => {
     await ScreenshotService.ClosePin(id)

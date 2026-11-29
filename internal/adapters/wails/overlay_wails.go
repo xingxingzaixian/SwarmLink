@@ -188,6 +188,20 @@ func (h *WailsOverlayHost) CloseOverlays() error {
 	return nil
 }
 
+// SetOverlayClickThrough 让全部覆盖层窗口忽略 / 恢复鼠标事件。
+func (h *WailsOverlayHost) SetOverlayClickThrough(ignore bool) error {
+	app := h.getApp()
+	if app == nil {
+		return nil
+	}
+	for _, win := range app.Window.GetAll() {
+		if strings.HasPrefix(win.Name(), overlayWindowPrefix) {
+			win.SetIgnoreMouseEvents(ignore)
+		}
+	}
+	return nil
+}
+
 // OpenPin 开一个贴图窗口。
 //
 // 与覆盖层的关键区别：

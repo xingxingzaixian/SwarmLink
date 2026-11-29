@@ -7,7 +7,23 @@ package screencap
 
 #include <CoreGraphics/CoreGraphics.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <dlfcn.h>
 #include <stdlib.h>
+
+// macOS 15 SDK 把 CGWindowListCreateImage 标成 unavailable，但运行时符号仍在。
+// 用 dlsym 取函数指针，避免在新 SDK 下直接引用导致编译失败。
+typedef CGImageRef (*sl_CGWindowListCreateImage_fn)(CGRect, CGWindowListOption, CGWindowID, CGWindowImageOption);
+
+static CGImageRef sl_window_list_create_image(CGRect screenRect) {
+	static sl_CGWindowListCreateImage_fn fn;
+	static int once;
+	if (!once) {
+		fn = (sl_CGWindowListCreateImage_fn)dlsym(RTLD_DEFAULT, "CGWindowListCreateImage");
+		once = 1;
+	}
+	if (!fn) return NULL;
+	return fn(screenRect, kCGWindowListOptionOnScreenOnly, kCGNullWindowID, kCGWindowImageDefault);
+}
 
 // sl_capture_rect 抓取【指定矩形】那块屏幕的画面。
 //
@@ -24,11 +40,7 @@ static int sl_capture_rect(CGRect screenRect, int32_t excludePID, int32_t *outW,
 	(void)excludePID; // 见函数说明：本平台只支持「整屏合成」
 
 	// 整屏合成：kCGNullWindowID 表示「矩形内所有在屏窗口」。
-	//
-	// 注意 32 位类型名是 kCFNumberSInt32Type（CFNumber.h）；写成
-	// kCFNumberInt32Type 在 Windows 的思维里很自然，但它在 SDK 里不存在。
-	CGImageRef img = CGWindowListCreateImage(screenRect, kCGWindowListOptionOnScreenOnly,
-		kCGNullWindowID, kCGWindowImageDefault);
+	CGImageRef img = sl_window_list_create_image(screenRect);
 	if (!img) return 4;
 
 	size_t w = CGImageGetWidth(img);
@@ -201,4 +213,21 @@ func displays() ([]ports.Display, error) {
 		return nil, fmt.Errorf("screencap: macOS 没有枚举到任何显示器")
 	}
 	return out, nil
+}
+
+// captureRegion：先抓整块屏再裁物理矩形。
+func captureRegion(ctx context.Context, displayIndex int, r ports.PhysRect) (ports.ScreenImage, error) {
+	img, err := captureDisplay(ctx, displayIndex, false)
+	if err != nil {
+		return ports.ScreenImage{}, err
+	}
+	return CropRGBA(img, r)
+}
+
+func listWindows(_ context.Context) ([]ports.WindowInfo, error) {
+	return nil, fmt.Errorf("%w：ListWindows（即将支持）", ErrUnsupported)
+}
+
+func captureWindow(_ context.Context, _ string) (ports.ScreenImage, error) {
+	return ports.ScreenImage{}, fmt.Errorf("%w：CaptureWindow（即将支持）", ErrUnsupported)
 }

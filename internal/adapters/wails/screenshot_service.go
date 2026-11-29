@@ -56,6 +56,11 @@ type ScreenshotService struct {
 	pins map[int]*pinSession
 	// pinSeq 是下一个贴图 id（只增不减，避免同一窗口名被复用）。
 	pinSeq int
+	// closedPins 是本进程内关掉的贴图，供「恢复贴图」；最新在末尾。
+	closedPins []closedPin
+
+	// delayCancel 在延时等待期间非 nil；CancelOverlay 会关闭它以中断等待。
+	delayCancel chan struct{}
 }
 
 // IsCapturing 报告当前是否有交互式截图会话在进行。
@@ -66,7 +71,7 @@ type ScreenshotService struct {
 func (s *ScreenshotService) IsCapturing() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.session != nil
+	return s.session != nil || s.delayCancel != nil
 }
 
 // SendDraft 把输入框里的截图草稿发出去。

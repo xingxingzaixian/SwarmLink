@@ -1,13 +1,20 @@
 package wails
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"fmt"
+	"image"
+	_ "image/jpeg"
+	_ "image/png"
+	"time"
 
 	"github.com/swarmlink/swarmlink/internal/domain/message"
 	"github.com/swarmlink/swarmlink/internal/domain/ports"
+	"github.com/swarmlink/swarmlink/internal/infra/clock"
 	"github.com/swarmlink/swarmlink/internal/infra/imagecodec"
+	"github.com/swarmlink/swarmlink/internal/shotcore"
 )
 
 // ---------------------------------------------------------------------------
@@ -77,6 +84,9 @@ type OverlayHost interface {
 	FocusOverlay(name string) error
 	// CloseOverlays 关掉全部覆盖层窗口。
 	CloseOverlays() error
+	// SetOverlayClickThrough 让全部覆盖层窗口忽略鼠标（滚轮落到下层应用）。
+	// 滚动长截图模式用；键盘仍可落到已聚焦的覆盖层上。
+	SetOverlayClickThrough(ignore bool) error
 	// MinimizeMain 最小化主窗口，并在系统确认收起之后返回。
 	//
 	// 「隐藏本窗口」的截屏靠它：抓屏必须发生在窗口真正收起之后，
@@ -111,6 +121,13 @@ type overlaySession struct {
 	// 只有为 true 时收尾才需要恢复窗口 —— keep_window 模式下去动
 	// 用户的窗口是最不该做的事。
 	mainMinimized bool
+
+	// scroll 非 nil 表示正处于选区滚动长截图模式。
+	scroll        *shotcore.ScrollSession
+	scrollDisplay int
+
+	// presets[i] 非 nil 时，第 i 块屏覆盖层应预置该物理像素选区。
+	presets []*ports.PhysRect
 }
 
 // ---------------------------------------------------------------------------
@@ -133,7 +150,9 @@ type overlaySession struct {
 // 不依赖抓屏实现的行为。
 //
 // 抓屏必须先于开窗完成：窗口一旦出现，它自己就会入镜。
-func (s *ScreenshotService) BeginCapture(mode string) (OverlaySessionDTO, error) {
+//
+// delaySec > 0 时先等待再抓屏（默认可选 3/5/10）；等待中 CancelOverlay 可取消。
+func (s *ScreenshotService) BeginCapture(mode string, delaySec int) (OverlaySessionDTO, error) {
 	if s.d.Capturer == nil {
 		return OverlaySessionDTO{}, fmt.Errorf("截屏功能不可用：本机没有可用的屏幕抓取实现")
 	}
@@ -141,9 +160,46 @@ func (s *ScreenshotService) BeginCapture(mode string) (OverlaySessionDTO, error)
 		return OverlaySessionDTO{}, fmt.Errorf("截屏功能不可用：本机没有可用的覆盖层窗口实现")
 	}
 
-	// 上一次会话可能还开着（用户按了 Esc 但窗口没关干净）。
+	// 上一次会话 / 延时可能还在。
 	_ = s.closeOverlaySession()
 
+	if delaySec < 0 {
+		delaySec = 0
+	}
+	if delaySec > 0 {
+		if err := s.waitCaptureDelay(delaySec); err != nil {
+			return OverlaySessionDTO{}, err
+		}
+	}
+	return s.beginCaptureNow(mode)
+}
+
+func (s *ScreenshotService) waitCaptureDelay(delaySec int) error {
+	clk := s.d.Clock
+	if clk == nil {
+		clk = clock.New()
+	}
+	cancel := make(chan struct{})
+	s.mu.Lock()
+	s.delayCancel = cancel
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		if s.delayCancel == cancel {
+			s.delayCancel = nil
+		}
+		s.mu.Unlock()
+	}()
+
+	select {
+	case <-clk.After(time.Duration(delaySec) * time.Second):
+		return nil
+	case <-cancel:
+		return fmt.Errorf("延时截屏已取消")
+	}
+}
+
+func (s *ScreenshotService) beginCaptureNow(mode string) (OverlaySessionDTO, error) {
 	displays, err := s.d.Capturer.Displays()
 	if err != nil {
 		return OverlaySessionDTO{}, err
@@ -266,20 +322,55 @@ func (s *ScreenshotService) GetOverlayImage(index int) (OverlayImageDTO, error) 
 		return OverlayImageDTO{}, fmt.Errorf("显示器序号越界（要第 %d 块）", index)
 	}
 	d := s.session.displays[index]
-	return OverlayImageDTO{
+	dto := OverlayImageDTO{
 		MIME:        "image/jpeg",
 		Width:       d.PhysicalWidth,
 		Height:      d.PhysicalHeight,
 		ScaleFactor: d.ScaleFactor,
 		DataBase64:  base64.StdEncoding.EncodeToString(s.session.images[index]),
-	}, nil
+	}
+	if index < len(s.session.presets) && s.session.presets[index] != nil {
+		p := s.session.presets[index]
+		dto.HasPreset = true
+		dto.PresetX, dto.PresetY = p.X, p.Y
+		dto.PresetW, dto.PresetH = p.W, p.H
+	}
+	return dto, nil
 }
 
-// CommitOverlay 提交用户在覆盖层里选好并标注完的结果。
-//
-// 结果以 base64 JPEG 交上来：裁剪与标注都在前端 Canvas 上完成
-// （同一套代码在三个平台通用），后端只做校验与投递。
+// CommitOverlay 兼容旧前端：默认出口改为写入剪贴板（规格 §3.1）。
+// 新前端应显式调用 CommitClipboard / CommitDraft。
 func (s *ScreenshotService) CommitOverlay(dataB64 string, width, height int) error {
+	return s.CommitClipboard(dataB64, width, height)
+}
+
+// CommitClipboard 把覆盖层结果写入系统剪贴板并结束会话；不进聊天草稿。
+func (s *ScreenshotService) CommitClipboard(dataB64 string, width, height int) error {
+	data, err := decodeImageBytes(dataB64)
+	if err != nil {
+		return err
+	}
+	if width <= 0 || height <= 0 {
+		return fmt.Errorf("截图结果尺寸无效（%d×%d）", width, height)
+	}
+	if _, err := imagecodec.Sniff(data); err != nil {
+		return fmt.Errorf("截图结果不是可识别的图片")
+	}
+	img, err := rgbaFromEncoded(data)
+	if err != nil {
+		return err
+	}
+	if s.d.Clipboard == nil {
+		return fmt.Errorf("截图剪贴板未配置")
+	}
+	if err := s.d.Clipboard.WritePNG(context.Background(), img); err != nil {
+		return err
+	}
+	return s.closeOverlaySession()
+}
+
+// CommitDraft 把覆盖层结果送进 DraftSink（聊天草稿）并结束会话；不写剪贴板。
+func (s *ScreenshotService) CommitDraft(dataB64 string, width, height int) error {
 	data, err := decodeImageBytes(dataB64)
 	if err != nil {
 		return err
@@ -290,26 +381,60 @@ func (s *ScreenshotService) CommitOverlay(dataB64 string, width, height int) err
 	if width <= 0 || height <= 0 {
 		return fmt.Errorf("截图结果尺寸无效（%d×%d）", width, height)
 	}
-	if _, err := imagecodec.Sniff(data); err != nil {
+	mime, err := imagecodec.Sniff(data)
+	if err != nil {
 		return fmt.Errorf("截图结果不是可识别的图片")
 	}
 
-	if err := s.closeOverlaySession(); err != nil {
-		return err
+	enc := ports.EncodedImage{MIME: mime, Width: width, Height: height, Data: data}
+	if s.d.Draft != nil {
+		if err := s.d.Draft.AcceptDraft(context.Background(), enc); err != nil {
+			return err
+		}
+	} else if s.d.Overlay != nil {
+		// 未注入 DraftSink 时退回事件，兼容旧装配。
+		s.d.Overlay.Emit(EventScreenshotReady, ScreenshotDTO{
+			MIME:       mime,
+			Width:      width,
+			Height:     height,
+			DataBase64: base64.StdEncoding.EncodeToString(data),
+		})
 	}
-	// 通知主窗口：草稿就绪。
-	s.d.Overlay.Emit(EventScreenshotReady, ScreenshotDTO{
-		MIME:       "image/jpeg",
-		Width:      width,
-		Height:     height,
-		DataBase64: base64.StdEncoding.EncodeToString(data),
-	})
-	return nil
+	return s.closeOverlaySession()
 }
 
-// CancelOverlay 放弃这次截图。
+// CancelOverlay 放弃这次截图（含进行中的延时等待）。
 func (s *ScreenshotService) CancelOverlay() error {
+	s.mu.Lock()
+	if s.delayCancel != nil {
+		close(s.delayCancel)
+		s.delayCancel = nil
+	}
+	s.mu.Unlock()
 	return s.closeOverlaySession()
+}
+
+// rgbaFromEncoded 把 PNG/JPEG 字节解成紧密 RGBA，供 ClipboardImage.WritePNG 使用。
+func rgbaFromEncoded(data []byte) (ports.ScreenImage, error) {
+	img, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return ports.ScreenImage{}, fmt.Errorf("解码截图失败: %w", err)
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	rgba, ok := img.(*image.RGBA)
+	if !ok || rgba.Stride != w*4 || len(rgba.Pix) != w*h*4 {
+		out := image.NewRGBA(b)
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			for x := b.Min.X; x < b.Max.X; x++ {
+				out.Set(x, y, img.At(x, y))
+			}
+		}
+		rgba = out
+	}
+	pix := make([]byte, w*h*4)
+	copy(pix, rgba.Pix[:w*h*4])
+	return ports.ScreenImage{Width: w, Height: h, Data: pix}, nil
 }
 
 // closeOverlaySession 关掉全部覆盖层窗口并清掉会话。
@@ -328,6 +453,7 @@ func (s *ScreenshotService) closeOverlaySession() error {
 	if s.d.Overlay == nil {
 		return nil
 	}
+	_ = s.d.Overlay.SetOverlayClickThrough(false)
 	closeErr := s.d.Overlay.CloseOverlays()
 
 	// 只有「为了抓屏而最小化过」才恢复：keep_window 模式下动用户的

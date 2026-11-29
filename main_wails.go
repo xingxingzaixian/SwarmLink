@@ -24,6 +24,7 @@ package main
 import (
 	"context"
 	"embed"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"log"
@@ -38,6 +39,7 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/events"
 
+	"github.com/swarmlink/swarmlink/internal/adapters/clipimage"
 	"github.com/swarmlink/swarmlink/internal/adapters/config"
 	"github.com/swarmlink/swarmlink/internal/adapters/notify"
 	"github.com/swarmlink/swarmlink/internal/adapters/screencap"
@@ -300,7 +302,11 @@ func main() {
 		ConfigDir:     node.ConfigDir,
 		LogPath:       logPath,
 		// 截屏：抓本机屏幕的平台能力（纯本地，无远端触发路径）。
-		Capturer: screencap.New(),
+		Capturer:  screencap.New(),
+		Clipboard: clipimage.New(),
+		Clock:     node.Clk,
+		// DraftSink：把截图送进主窗口草稿事件（standalone 壳可不装）。
+		Draft: screenshotDraftSink{host: overlayHost},
 		// 截屏：开覆盖层窗口的能力（选区与标注都在那层窗口里做）。
 		Overlay: overlayHost,
 	})
@@ -398,7 +404,7 @@ func main() {
 			if services.Screenshot.IsCapturing() {
 				return
 			}
-			if _, err := services.Screenshot.BeginCapture(ports.ScreenshotModeHideWindow); err != nil {
+			if _, err := services.Screenshot.BeginCapture(ports.ScreenshotModeHideWindow, 0); err != nil {
 				slog.Warn("全局热键截屏失败", "err", err)
 			}
 		},
@@ -881,3 +887,21 @@ const (
 	// popupLinger 是新消息气泡停留的时长：够看清「谁发来的」，又不至于烦人。
 	popupLinger = 4 * time.Second
 )
+
+// screenshotDraftSink 把 shotcore 的 DraftSink 接到主窗口事件总线上。
+type screenshotDraftSink struct {
+	host wadapter.OverlayHost
+}
+
+func (s screenshotDraftSink) AcceptDraft(_ context.Context, img ports.EncodedImage) error {
+	if s.host == nil {
+		return fmt.Errorf("screenshot draft: overlay host missing")
+	}
+	s.host.Emit(wadapter.EventScreenshotReady, wadapter.ScreenshotDTO{
+		MIME:       img.MIME,
+		Width:      img.Width,
+		Height:     img.Height,
+		DataBase64: base64.StdEncoding.EncodeToString(img.Data),
+	})
+	return nil
+}

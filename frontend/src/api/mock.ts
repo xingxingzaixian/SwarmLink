@@ -941,7 +941,7 @@ export function createMockApi(): SwarmApi {
     async setActiveConversation() {
       // 空实现：mock 里没有提示决策，收下即可
     },
-    async beginCapture() {
+    async beginCapture(_mode?: string, _delaySec?: number) {
       // mock 里没有真的屏幕可抓，也不该真的弹窗（也就不需要最小化主窗口）。
       // 返回一块「假显示器」让调用方能走通流程。
       return {
@@ -958,6 +958,12 @@ export function createMockApi(): SwarmApi {
           }
         ]
       }
+    },
+    async beginCaptureDisplay(mode?: string, _displayIndex?: number, delaySec?: number) {
+      return this.beginCapture(mode, delaySec)
+    },
+    async beginCaptureFocusedWindow() {
+      throw new Error('mock 不支持焦点窗口截屏')
     },
     async getOverlayImage() {
       // 一张 1x1 的黑图：够让覆盖层跑通，不占地方。
@@ -978,14 +984,48 @@ export function createMockApi(): SwarmApi {
     async commitOverlay() {
       // 空实现：mock 里没有真窗口
     },
+    async commitClipboard() {
+      // 空实现：mock 里没有真剪贴板
+    },
+    async commitDraft() {
+      // 空实现：mock 里没有真草稿事件
+    },
     async cancelOverlay() {
       // 空实现：mock 里没有真窗口
+    },
+    async beginScroll() {
+      // mock：不支持滚动
+      throw new Error('mock 不支持滚动长截图')
+    },
+    async scrollTick() {
+      return { mime: 'image/jpeg', width: 1, height: 1, dataBase64: '', status: 'unchanged' }
+    },
+    async endScroll() {
+      return {
+        mime: 'image/jpeg',
+        width: 1,
+        height: 1,
+        scaleFactor: 1,
+        dataBase64: ''
+      }
+    },
+    async cancelScroll() {
+      // 空实现
     },
     async saveOverlay() {
       // 空实现：mock 里没有真文件系统
     },
     async pinOverlay() {
       // 空实现：mock 里没有真窗口。返回 0 让调用方走通「贴图后收起覆盖层」。
+      return 0
+    },
+    async pinBytes() {
+      return 0
+    },
+    async listClosedPins() {
+      return []
+    },
+    async restoreClosedPin() {
       return 0
     },
     async getPinImage() {

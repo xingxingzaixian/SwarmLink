@@ -396,3 +396,20 @@ func (c *canvas) blit(dx, dy int, src []byte, srcW, srcH int) {
 		}
 	}
 }
+
+// captureRegion：整屏 + 裁剪。窗口列表/单窗在 Linux 明确降级。
+func captureRegion(ctx context.Context, displayIndex int, r ports.PhysRect) (ports.ScreenImage, error) {
+	img, err := captureDisplay(ctx, displayIndex, false)
+	if err != nil {
+		return ports.ScreenImage{}, err
+	}
+	return CropRGBA(img, r)
+}
+
+func listWindows(_ context.Context) ([]ports.WindowInfo, error) {
+	return nil, fmt.Errorf("%w：ListWindows", ErrUnsupported)
+}
+
+func captureWindow(_ context.Context, _ string) (ports.ScreenImage, error) {
+	return ports.ScreenImage{}, fmt.Errorf("%w：CaptureWindow", ErrUnsupported)
+}

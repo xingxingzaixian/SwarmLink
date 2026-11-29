@@ -17,7 +17,6 @@ package screencap
 
 import (
 	"context"
-	"errors"
 
 	"github.com/swarmlink/swarmlink/internal/domain/ports"
 )
@@ -26,11 +25,9 @@ import (
 // ports 包（domain 层）—— 服务层也要用它们，而红线 R2 规定适配器之间
 // 禁止互引，让服务层 import 本包只为拿两个常量是不必要的架构破坏。
 
-// ErrUnsupported 表示当前平台没有截屏实现。
-//
-// 它是【可预期】的错误（不是 bug）：调用方应当把它翻译成一句人话
-// （「当前平台暂不支持截屏」），而不是当成故障上报。
-var ErrUnsupported = errors.New("screencap: 当前平台不支持截屏")
+// ErrUnsupported 与 ports.ErrUnsupported 是同一错误值，保留本包别名以免
+// 既有 errors.Is(..., screencap.ErrUnsupported) 调用方断裂。
+var ErrUnsupported = ports.ErrUnsupported
 
 // Capturer 是 ports.ScreenCapturer 的实现。
 //
@@ -53,4 +50,19 @@ func (c *Capturer) Displays() ([]ports.Display, error) {
 // CaptureDisplay 实现 ports.ScreenCapturer。
 func (c *Capturer) CaptureDisplay(ctx context.Context, index int, excludeSelf bool) (ports.ScreenImage, error) {
 	return captureDisplay(ctx, index, excludeSelf)
+}
+
+// CaptureRegion 实现 ports.ScreenCapturer。
+func (c *Capturer) CaptureRegion(ctx context.Context, displayIndex int, r ports.PhysRect) (ports.ScreenImage, error) {
+	return captureRegion(ctx, displayIndex, r)
+}
+
+// ListWindows 实现 ports.ScreenCapturer。
+func (c *Capturer) ListWindows(ctx context.Context) ([]ports.WindowInfo, error) {
+	return listWindows(ctx)
+}
+
+// CaptureWindow 实现 ports.ScreenCapturer。
+func (c *Capturer) CaptureWindow(ctx context.Context, windowID string) (ports.ScreenImage, error) {
+	return captureWindow(ctx, windowID)
 }

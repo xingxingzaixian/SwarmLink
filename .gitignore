@@ -34,3 +34,6 @@ plan/
 
 # Brainstorm / agent local artifacts
 .superpowers/
+
+# Git worktrees (isolated feature checkouts)
+.worktrees/

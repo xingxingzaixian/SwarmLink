@@ -17,19 +17,24 @@ import (
 // 截屏的「开窗」是外壳职责，服务层只该保证「算对了位置、传对了尺寸」——
 // 用一个记录型的假实现，就能把这两件事钉死在测试里。
 type fakeOverlayHost struct {
-	overlays  int
-	pins      []PinOptions
-	closed    []string
-	minimized bool
-	restored  bool
+	overlays     int
+	pins         []PinOptions
+	closed       []string
+	minimized    bool
+	restored     bool
+	clickThrough bool
 }
 
 func (f *fakeOverlayHost) OpenOverlay(OverlayOptions) error { f.overlays++; return nil }
 func (f *fakeOverlayHost) ShowOverlay(string) error         { return nil }
 func (f *fakeOverlayHost) FocusOverlay(string) error        { return nil }
 func (f *fakeOverlayHost) CloseOverlays() error             { return nil }
-func (f *fakeOverlayHost) MinimizeMain() error              { f.minimized = true; return nil }
-func (f *fakeOverlayHost) RestoreMain() error               { f.restored = true; return nil }
+func (f *fakeOverlayHost) SetOverlayClickThrough(ignore bool) error {
+	f.clickThrough = ignore
+	return nil
+}
+func (f *fakeOverlayHost) MinimizeMain() error { f.minimized = true; return nil }
+func (f *fakeOverlayHost) RestoreMain() error  { f.restored = true; return nil }
 func (f *fakeOverlayHost) OpenPin(opts PinOptions) error {
 	f.pins = append(f.pins, opts)
 	return nil
@@ -261,5 +266,51 @@ func TestClosePinIsIdempotent(t *testing.T) {
 	}
 	if _, err := svc.GetPinImage(id); err == nil {
 		t.Fatal("关掉之后不应再取到内容")
+	}
+}
+
+func TestPinFromPNGBytes(t *testing.T) {
+	svc, host := newScreenshotService(t)
+	if _, err := svc.PinBytes(base64.StdEncoding.EncodeToString([]byte("plain")), 10, 10, 0, 0); err == nil {
+		t.Fatal("非法字节必须报错")
+	}
+	id, err := svc.PinBytes(readTestPNGB64(t), 32, 24, 40, 50)
+	if err != nil {
+		t.Fatalf("PinBytes: %v", err)
+	}
+	if len(host.pins) != 1 {
+		t.Fatalf("应开 1 个贴图，得 %d", len(host.pins))
+	}
+	if _, err := svc.GetPinImage(id); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPinRecordPersistRoundTrip(t *testing.T) {
+	svc, host := newScreenshotService(t)
+	id, err := svc.PinBytes(readTestPNGB64(t), 32, 24, 10, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ClosePin(id); err != nil {
+		t.Fatal(err)
+	}
+	list := svc.ListClosedPins()
+	if len(list) != 1 {
+		t.Fatalf("closed=%d want 1", len(list))
+	}
+	host.pins = nil
+	newID, err := svc.RestoreClosedPin(0)
+	if err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	if len(host.pins) != 1 {
+		t.Fatalf("restore should OpenPin, got %d", len(host.pins))
+	}
+	if _, err := svc.GetPinImage(newID); err != nil {
+		t.Fatal(err)
+	}
+	if len(svc.ListClosedPins()) != 0 {
+		t.Fatal("restored entry should leave the closed list")
 	}
 }

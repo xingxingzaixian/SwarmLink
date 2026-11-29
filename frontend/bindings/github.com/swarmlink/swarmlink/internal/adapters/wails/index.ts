@@ -30,6 +30,7 @@ export {
 
 export type {
     BackgroundDTO,
+    ClosedPinDTO,
     ConversationDTO,
     DiagnosticsDTO,
     FolderDTO,
@@ -41,6 +42,7 @@ export type {
     OverlaySessionDTO,
     PeerDTO,
     PinImageDTO,
+    ScrollPreviewDTO,
     SeedDTO,
     SeedTestDTO,
     SelfCheckDTO,

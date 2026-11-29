@@ -424,3 +424,21 @@ func lastError() uintptr {
 	}
 	return 0
 }
+
+// captureRegion：先抓整块屏再裁物理矩形（第一期可接受；避免再走一套 BitBlt 坐标）。
+func captureRegion(ctx context.Context, displayIndex int, r ports.PhysRect) (ports.ScreenImage, error) {
+	img, err := captureDisplay(ctx, displayIndex, false)
+	if err != nil {
+		return ports.ScreenImage{}, err
+	}
+	return CropRGBA(img, r)
+}
+
+// listWindows / captureWindow：窗口枚举在 Task 9 接一键窗口截；此处先明确不支持以免假实现。
+func listWindows(_ context.Context) ([]ports.WindowInfo, error) {
+	return nil, fmt.Errorf("%w：ListWindows（即将支持）", ErrUnsupported)
+}
+
+func captureWindow(_ context.Context, _ string) (ports.ScreenImage, error) {
+	return ports.ScreenImage{}, fmt.Errorf("%w：CaptureWindow（即将支持）", ErrUnsupported)
+}

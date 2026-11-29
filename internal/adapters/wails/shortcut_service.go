@@ -228,7 +228,7 @@ var shortcutModifiers = map[string]bool{
 	"ctrl": true, "control": true,
 	"alt": true, "option": true,
 	"shift": true,
-	"cmd": true, "command": true, "cmdorctrl": true,
+	"cmd":   true, "command": true, "cmdorctrl": true,
 	"win": true, "super": true, "meta": true,
 }
 

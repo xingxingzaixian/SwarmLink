@@ -50,6 +50,28 @@ type pinSession struct {
 	// width / height 是图片 1:1 显示时的尺寸（DIP，不含阴影留白），
 	// 前端按它做缩放：窗口尺寸 = 基准尺寸 × 缩放比 + 两侧留白。
 	width, height int
+	// x / y 是贴图窗口左上角 DIP（含阴影留白外扩），恢复时用。
+	x, y int
+}
+
+// closedPin 是关掉后仍可「恢复」的贴图快照（进程内，最多保留 maxClosedPins 条）。
+type closedPin struct {
+	mime          string
+	dataB64       string
+	width, height int
+	x, y          int
+}
+
+const maxClosedPins = 20
+
+// ClosedPinDTO 是恢复列表里的一条摘要。
+type ClosedPinDTO struct {
+	Index  int    `json:"index"`
+	MIME   string `json:"mime"`
+	Width  int    `json:"width"`
+	Height int    `json:"height"`
+	X      int    `json:"x"`
+	Y      int    `json:"y"`
 }
 
 // SaveOverlay 把截图另存到用户选定的路径。
@@ -142,6 +164,38 @@ func (s *ScreenshotService) PinOverlay(displayIndex int, dataB64 string, width, 
 	x := innerX - pinShadowPad
 	y := innerY - pinShadowPad
 
+	s.mu.Unlock()
+	return s.openPinWindow(base64.StdEncoding.EncodeToString(data), "image/"+format, dipW, dipH, x, y)
+}
+
+// PinBytes 不依赖截图会话，把任意 PNG/JPEG 贴到桌面指定 DIP 位置。
+//
+// 给「从文件 / 恢复列表」用；剪贴板读图仍受平台能力限制，前端有字节即可调它。
+func (s *ScreenshotService) PinBytes(dataB64 string, width, height, x, y int) (int, error) {
+	if s.d.Overlay == nil {
+		return 0, fmt.Errorf("贴图不可用：本机没有可用的窗口实现")
+	}
+	if width <= 0 || height <= 0 {
+		return 0, fmt.Errorf("贴图尺寸无效（%d×%d）", width, height)
+	}
+	data, err := handoffImageBytes(dataB64)
+	if err != nil {
+		return 0, err
+	}
+	format, err := imagecodec.Sniff(data)
+	if err != nil {
+		return 0, fmt.Errorf("不是可识别的图片格式")
+	}
+	return s.openPinWindow(
+		base64.StdEncoding.EncodeToString(data),
+		"image/"+format,
+		width, height,
+		x-pinShadowPad, y-pinShadowPad,
+	)
+}
+
+func (s *ScreenshotService) openPinWindow(dataB64, mime string, dipW, dipH, x, y int) (int, error) {
+	s.mu.Lock()
 	id := s.pinSeq
 	s.pinSeq++
 	name := fmt.Sprintf("%s%d", pinWindowPrefix, id)
@@ -150,10 +204,12 @@ func (s *ScreenshotService) PinOverlay(displayIndex int, dataB64 string, width, 
 	}
 	s.pins[id] = &pinSession{
 		name:    name,
-		mime:    "image/" + format,
-		dataB64: base64.StdEncoding.EncodeToString(data),
+		mime:    mime,
+		dataB64: dataB64,
 		width:   dipW,
 		height:  dipH,
+		x:       x,
+		y:       y,
 	}
 	s.mu.Unlock()
 
@@ -164,11 +220,12 @@ func (s *ScreenshotService) PinOverlay(displayIndex int, dataB64 string, width, 
 		Y:      y,
 		Width:  dipW + 2*pinShadowPad,
 		Height: dipH + 2*pinShadowPad,
-		// 窗口没了就把字节放掉：ClosePin 与「用户直接关窗口」两条路
-		// 都要落到这里，否则图片会一直留在内存里。
 		onClose: func() {
 			s.mu.Lock()
-			delete(s.pins, id)
+			if p, ok := s.pins[id]; ok {
+				s.archiveClosedPinLocked(p)
+				delete(s.pins, id)
+			}
 			s.mu.Unlock()
 		},
 	}
@@ -179,6 +236,45 @@ func (s *ScreenshotService) PinOverlay(displayIndex int, dataB64 string, width, 
 		return 0, fmt.Errorf("打开贴图窗口失败: %w", err)
 	}
 	return id, nil
+}
+
+func (s *ScreenshotService) archiveClosedPinLocked(p *pinSession) {
+	s.closedPins = append(s.closedPins, closedPin{
+		mime: p.mime, dataB64: p.dataB64,
+		width: p.width, height: p.height,
+		x: p.x, y: p.y,
+	})
+	if len(s.closedPins) > maxClosedPins {
+		s.closedPins = s.closedPins[len(s.closedPins)-maxClosedPins:]
+	}
+}
+
+// ListClosedPins 返回本进程内关掉的贴图（最新在末尾）。
+func (s *ScreenshotService) ListClosedPins() []ClosedPinDTO {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]ClosedPinDTO, 0, len(s.closedPins))
+	for i, p := range s.closedPins {
+		out = append(out, ClosedPinDTO{
+			Index: i, MIME: p.mime,
+			Width: p.width, Height: p.height,
+			X: p.x, Y: p.y,
+		})
+	}
+	return out
+}
+
+// RestoreClosedPin 按 ListClosedPins 的 index 重新打开贴图，并从表中移除。
+func (s *ScreenshotService) RestoreClosedPin(index int) (int, error) {
+	s.mu.Lock()
+	if index < 0 || index >= len(s.closedPins) {
+		s.mu.Unlock()
+		return 0, fmt.Errorf("没有可恢复的贴图")
+	}
+	p := s.closedPins[index]
+	s.closedPins = append(s.closedPins[:index], s.closedPins[index+1:]...)
+	s.mu.Unlock()
+	return s.openPinWindow(p.dataB64, p.mime, p.width, p.height, p.x, p.y)
 }
 
 // GetPinImage 取一张贴图的内容（贴图窗口自己在加载完成后调用）。
@@ -198,10 +294,14 @@ func (s *ScreenshotService) GetPinImage(id int) (PinImageDTO, error) {
 }
 
 // ClosePin 关掉一张贴图（幂等：已经关掉的再关一次不算错）。
+// 关掉的图进入进程内恢复列表。
 func (s *ScreenshotService) ClosePin(id int) error {
 	s.mu.Lock()
 	p, ok := s.pins[id]
-	delete(s.pins, id)
+	if ok {
+		s.archiveClosedPinLocked(p)
+		delete(s.pins, id)
+	}
 	s.mu.Unlock()
 
 	if !ok || s.d.Overlay == nil {

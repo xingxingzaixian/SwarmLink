@@ -36,6 +36,18 @@ export interface BackgroundDTO {
 }
 
 /**
+ * ClosedPinDTO 是恢复列表里的一条摘要。
+ */
+export interface ClosedPinDTO {
+    "index": number;
+    "mime": string;
+    "width": number;
+    "height": number;
+    "x": number;
+    "y": number;
+}
+
+/**
  * ConversationDTO 是会话列表项。
  */
 export interface ConversationDTO {
@@ -219,6 +231,16 @@ export interface OverlayImageDTO {
      * DataBase64 是底图字节的 base64。
      */
     "dataBase64": string;
+
+    /**
+     * HasPreset 为真时，覆盖层应把选区初始化为下面的物理像素矩形
+     * （一键整屏 / 焦点窗口）。
+     */
+    "hasPreset": boolean;
+    "presetX": number;
+    "presetY": number;
+    "presetW": number;
+    "presetH": number;
 }
 
 /**
@@ -286,6 +308,21 @@ export interface PinImageDTO {
      * DataBase64 是图片字节的 base64。
      */
     "dataBase64": string;
+}
+
+/**
+ * ScrollPreviewDTO 是一次滚动 Tick 的预览。
+ */
+export interface ScrollPreviewDTO {
+    "mime": string;
+    "width": number;
+    "height": number;
+    "dataBase64": string;
+
+    /**
+     * "extended" | "unchanged"
+     */
+    "status": string;
 }
 
 /**

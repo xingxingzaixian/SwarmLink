@@ -483,6 +483,13 @@ type OverlayImageDTO struct {
 	ScaleFactor float64 `json:"scaleFactor"`
 	// DataBase64 是底图字节的 base64。
 	DataBase64 string `json:"dataBase64"`
+	// HasPreset 为真时，覆盖层应把选区初始化为下面的物理像素矩形
+	// （一键整屏 / 焦点窗口）。
+	HasPreset bool `json:"hasPreset"`
+	PresetX   int  `json:"presetX"`
+	PresetY   int  `json:"presetY"`
+	PresetW   int  `json:"presetW"`
+	PresetH   int  `json:"presetH"`
 }
 
 // PinImageDTO 是一张贴图的内容（贴图窗口按 id 取自己的那一张）。

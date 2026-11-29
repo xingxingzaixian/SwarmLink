@@ -408,6 +408,16 @@ export interface PinImage {
   dataBase64: string
 }
 
+/** 已关闭、可恢复的贴图摘要。 */
+export interface ClosedPin {
+  index: number
+  mime: string
+  width: number
+  height: number
+  x: number
+  y: number
+}
+
 /**
  * 一次交互式截图的会话描述。
  *
@@ -441,6 +451,22 @@ export interface OverlayImage {
   /** DIP → 物理像素的倍率：前端据此换算鼠标坐标。 */
   scaleFactor: number
   dataBase64: string
+  /** 一键整屏 / 焦点窗口时预置选区。 */
+  hasPreset?: boolean
+  presetX?: number
+  presetY?: number
+  presetW?: number
+  presetH?: number
+}
+
+/** 滚动长截图一次 Tick 的预览。 */
+export interface ScrollPreview {
+  mime: string
+  width: number
+  height: number
+  dataBase64: string
+  /** `extended` = 拼进了新内容；`unchanged` = 无新内容。 */
+  status: 'extended' | 'unchanged' | string
 }
 
 /**
@@ -823,6 +849,12 @@ export interface SwarmApi {
   getPinImage(id: number): Promise<PinImage>
   /** 关掉一张贴图（幂等：已经关掉的再关一次不算错）。 */
   closePin(id: number): Promise<void>
+  /** 不依赖截图会话，把图片贴到桌面（DIP 坐标）。 */
+  pinBytes(dataB64: string, width: number, height: number, x: number, y: number): Promise<number>
+  /** 本进程内已关闭、可恢复的贴图列表。 */
+  listClosedPins(): Promise<ClosedPin[]>
+  /** 恢复一条关闭的贴图。 */
+  restoreClosedPin(index: number): Promise<number>
   /**
    * 开始一次交互式截图：抓下所有屏幕，开出全屏的覆盖层窗口。
    *
@@ -832,7 +864,14 @@ export interface SwarmApi {
    * `keep_window` 保留（主窗口一起入镜）、`hide_window` 先最小化主窗口
    * 再抓屏（截图会话结束时恢复）。两者都是交互式。
    */
-  beginCapture(mode: string): Promise<OverlaySession>
+  /**
+   * 开始交互式截图。`delaySec` 为倒计时秒数（0 = 立即；常用 3/5/10）。
+   */
+  beginCapture(mode: string, delaySec?: number): Promise<OverlaySession>
+  /** 一键截指定显示器（选区预置为整屏）。 */
+  beginCaptureDisplay(mode: string, displayIndex: number, delaySec?: number): Promise<OverlaySession>
+  /** 一键截焦点窗口（选区预置为窗口矩形）；不支持时抛错。 */
+  beginCaptureFocusedWindow(mode: string, delaySec?: number): Promise<OverlaySession>
   /** 取某块显示器的底图（覆盖层窗口自己调）。 */
   getOverlayImage(index: number): Promise<OverlayImage>
   /**
@@ -848,10 +887,27 @@ export interface SwarmApi {
    * 用户用鼠标在 A 屏选区、焦点却在 B 屏时，Esc / Enter 会被送错地方。
    */
   focusOverlay(index: number): Promise<void>
-  /** 提交选好并标注完的结果（base64 JPEG）。 */
+  /**
+   * @deprecated 兼容旧调用；行为等同 commitClipboard（默认出口为剪贴板）。
+   */
   commitOverlay(dataB64: string, width: number, height: number): Promise<void>
+  /** 写入系统剪贴板并结束会话（Enter /「完成」）。 */
+  commitClipboard(dataB64: string, width: number, height: number): Promise<void>
+  /** 送进聊天草稿并结束会话（Ctrl+Enter /「发到聊天」）。 */
+  commitDraft(dataB64: string, width: number, height: number): Promise<void>
   /** 放弃这次截图。 */
   cancelOverlay(): Promise<void>
+  /**
+   * 进入选区滚动长截图。选区为物理像素；成功后覆盖层鼠标穿透。
+   * Linux 等不支持时抛错，调用方应隐藏入口。
+   */
+  beginScroll(displayIndex: number, x: number, y: number, w: number, h: number): Promise<void>
+  /** 滚动节拍：抓一帧并拼接，返回预览。 */
+  scrollTick(): Promise<ScrollPreview>
+  /** 结束滚动，用长图替换该屏底图。 */
+  endScroll(): Promise<OverlayImage>
+  /** 放弃滚动，保留进入前的底图。 */
+  cancelScroll(): Promise<void>
   /**
    * 把输入框里的截图草稿发成一条图片消息。
    *
