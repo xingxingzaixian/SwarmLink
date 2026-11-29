@@ -453,6 +453,8 @@ const shot = useScreenshotStore()
 const shotDraft = computed(() => shot.draft)
 /** 正在抓屏（避免连点触发两次截图）。 */
 const shotBusy = ref(false)
+/** 延时秒数：0 = 立即；规格候选 3/5/10，默认立即（延时由用户显式选）。 */
+const shotDelay = ref(0)
 /**
  * 上一次用的截屏模式。
  *
@@ -489,18 +491,75 @@ const shotName = computed(() => {
  * 失败时给出一句能照着做的原因，而不是「截屏失败」—— 后端已经把
  * 「设置里关掉了」「平台不支持」「Wayland 不行」这些分别说了出来。
  */
-async function captureShot(mode: string): Promise<void> {
+async function captureShot(mode: string, delaySec = 0): Promise<void> {
   const c = conv.value
   if (!c || shotBusy.value) return
   shotBusy.value = true
   lastShotMode.value = mode
   try {
     const api = await getApi()
-    await api.beginCapture(mode)
+    if (delaySec > 0) ui.notify(`${delaySec} 秒后截屏…`)
+    await api.beginCapture(mode, delaySec)
   } catch (e: any) {
-    ui.notify(String(e?.message ?? e) || '截屏失败')
+    const msg = String(e?.message ?? e) || '截屏失败'
+    if (!msg.includes('已取消')) ui.notify(msg)
   } finally {
     shotBusy.value = false
+  }
+}
+
+/** 一键截主显示器（选区预置整屏）。 */
+async function captureDisplay(mode: string, delaySec = 0): Promise<void> {
+  const c = conv.value
+  if (!c || shotBusy.value) return
+  shotBusy.value = true
+  lastShotMode.value = mode
+  try {
+    const api = await getApi()
+    if (delaySec > 0) ui.notify(`${delaySec} 秒后截屏…`)
+    await api.beginCaptureDisplay(mode, 0, delaySec)
+  } catch (e: any) {
+    const msg = String(e?.message ?? e) || '截屏失败'
+    if (!msg.includes('已取消')) ui.notify(msg)
+  } finally {
+    shotBusy.value = false
+  }
+}
+
+/** 一键截焦点窗口；平台不支持时提示。 */
+async function captureFocusedWindow(mode: string, delaySec = 0): Promise<void> {
+  const c = conv.value
+  if (!c || shotBusy.value) return
+  shotBusy.value = true
+  lastShotMode.value = mode
+  try {
+    const api = await getApi()
+    if (delaySec > 0) ui.notify(`${delaySec} 秒后截屏…`)
+    await api.beginCaptureFocusedWindow(mode, delaySec)
+  } catch (e: any) {
+    const msg = String(e?.message ?? e) || '截屏失败'
+    if (/不支持|Unsupported|unsupported/i.test(msg)) {
+      ui.notify('当前平台暂不支持焦点窗口截屏')
+    } else if (!msg.includes('已取消')) {
+      ui.notify(msg)
+    }
+  } finally {
+    shotBusy.value = false
+  }
+}
+
+/** 恢复最近一条关掉的贴图。 */
+async function restoreLastPin(): Promise<void> {
+  try {
+    const api = await getApi()
+    const list = await api.listClosedPins()
+    if (!list.length) {
+      ui.notify('没有可恢复的贴图')
+      return
+    }
+    await api.restoreClosedPin(list[list.length - 1].index)
+  } catch (e: any) {
+    ui.notify(String(e?.message ?? e) || '恢复贴图失败')
   }
 }
 
@@ -680,16 +739,54 @@ async function restoreView(): Promise<void> {
           <Icon name="image" :size="17" />
         </button>
 
-        <!-- 截屏：两个按钮，只差「画面里要不要有蜂群自己」。
-             两者都是交互式截图（覆盖层里选区 + 标注），完成后进输入框草稿。 -->
+        <!-- 截屏：保留/隐藏本窗；延时 0/3/5/10（默认完成进剪贴板，Ctrl+Enter 才进草稿）。 -->
         <button class="icon-btn" :disabled="!conv || groupDissolved || shotBusy" title="截屏" aria-label="截屏（保留本窗口）"
-          @click="captureShot(SHOT_KEEP)">
+          @click="captureShot(SHOT_KEEP, shotDelay)">
           <Icon name="camera" :size="17" />
         </button>
         <button class="icon-btn" :disabled="!conv || groupDissolved || shotBusy"
           :title="hotkeys.withHint('隐藏窗口截屏', 'screenshot')" aria-label="截屏（隐藏本窗口）"
-          @click="captureShot(SHOT_HIDE)">
+          @click="captureShot(SHOT_HIDE, shotDelay)">
           <Icon name="cameraOff" :size="17" />
+        </button>
+        <select
+          class="shot-delay"
+          :disabled="!conv || groupDissolved || shotBusy"
+          title="延时截屏"
+          aria-label="延时截屏秒数"
+          v-model.number="shotDelay"
+        >
+          <option :value="0">立即</option>
+          <option :value="3">延时 3s</option>
+          <option :value="5">延时 5s</option>
+          <option :value="10">延时 10s</option>
+        </select>
+        <button
+          class="icon-btn"
+          :disabled="!conv || groupDissolved || shotBusy"
+          title="截当前显示器（整屏选区）"
+          aria-label="截当前显示器"
+          @click="captureDisplay(SHOT_HIDE, shotDelay)"
+        >
+          <Icon name="maximize" :size="17" />
+        </button>
+        <button
+          class="icon-btn"
+          :disabled="!conv || groupDissolved || shotBusy"
+          title="截焦点窗口"
+          aria-label="截焦点窗口"
+          @click="captureFocusedWindow(SHOT_HIDE, shotDelay)"
+        >
+          <Icon name="square" :size="17" />
+        </button>
+        <button
+          class="icon-btn"
+          :disabled="shotBusy"
+          title="恢复最近关闭的贴图"
+          aria-label="恢复贴图"
+          @click="restoreLastPin"
+        >
+          <Icon name="pushpin" :size="17" />
         </button>
 
         <div class="emoji-wrap">
@@ -952,6 +1049,21 @@ async function restoreView(): Promise<void> {
 }
 
 /* ---------------------------------------------------------------- 截屏 */
+
+.shot-delay {
+  height: 28px;
+  max-width: 88px;
+  padding: 0 6px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--divider);
+  background: var(--bg-sunken);
+  color: var(--fg);
+  font-size: 12px;
+}
+
+.shot-delay:disabled {
+  opacity: 0.5;
+}
 
 /* 草稿行：缩略图 + 文件名 + 操作。 */
 .shot-draft {

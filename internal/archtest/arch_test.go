@@ -271,6 +271,32 @@ func TestR3BusinessCodeDoesNotDependOnAdapters(t *testing.T) {
 	}
 }
 
+// TestShotcoreDoesNotDependOnChatOrWailsOrAdapters：shotcore 必须可抽出，
+// 不得依赖聊天应用层、Wails 或任何 adapters 实现。
+func TestShotcoreDoesNotDependOnChatOrWailsOrAdapters(t *testing.T) {
+	root := moduleRoot(t)
+	forbiddenPrefixes := []string{
+		modulePath + "/internal/adapters/",
+		modulePath + "/internal/app/",
+		"github.com/wailsapp/",
+	}
+	for _, f := range collectGoFiles(t, root) {
+		if f.isTest() || !strings.HasPrefix(f.rel, "internal/shotcore/") {
+			continue
+		}
+		for _, imp := range f.imports {
+			for _, p := range forbiddenPrefixes {
+				if strings.HasPrefix(imp, p) {
+					t.Errorf("shotcore 隔离违规：%s 不得 import %q", f.rel, imp)
+				}
+			}
+			if imp == modulePath+"/internal/domain/message" {
+				t.Errorf("shotcore 隔离违规：%s 不得 import 聊天 message 包 %q", f.rel, imp)
+			}
+		}
+	}
+}
+
 // TestRuleHelpersCatchWhatTheyClaim 钉住三条规则的边界判定。
 //
 // 存在的理由与本仓既有的教训一致：一个语义走样的测试替身会让用例变成空跑。

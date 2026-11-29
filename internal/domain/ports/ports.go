@@ -615,6 +615,24 @@ type Display struct {
 	PhysicalX, PhysicalY int
 }
 
+// PhysRect 是物理像素坐标系中的轴对齐矩形（与 ScreenImage 同一空间）。
+type PhysRect struct {
+	X, Y, W, H int
+}
+
+// WindowInfo 是平台中立的窗口描述；ID 由适配器生成的稳定字符串，领域层不解析。
+type WindowInfo struct {
+	ID      string
+	Title   string
+	X, Y    int // DIP
+	W, H    int
+	Phys    PhysRect
+	Focused bool
+}
+
+// ErrUnsupported 表示当前平台或会话不支持某项截屏能力（可预期，非 bug）。
+var ErrUnsupported = errors.New("screencap: 当前平台不支持该截屏能力")
+
 // ScreenCapturer 是「抓本机屏幕」这项平台能力。
 type ScreenCapturer interface {
 	// Capture 抓取【鼠标当前所在的那块显示器】的画面。
@@ -646,6 +664,17 @@ type ScreenCapturer interface {
 	// 只能按 display ID 抓整块屏（CGDisplayCreateImage 不支持任意矩形），
 	// 按矩形抓会让 macOS 变成特例。
 	CaptureDisplay(ctx context.Context, index int, excludeSelf bool) (ScreenImage, error)
+
+	// CaptureRegion 抓取指定显示器上的物理像素矩形。
+	//
+	// Linux（及不支持平台）应返回包装了 ErrUnsupported 的错误。
+	CaptureRegion(ctx context.Context, displayIndex int, r PhysRect) (ScreenImage, error)
+
+	// ListWindows 枚举当前可见的顶层窗口（平台中立描述）。
+	ListWindows(ctx context.Context) ([]WindowInfo, error)
+
+	// CaptureWindow 按 ListWindows 返回的 ID 抓取单个窗口画面。
+	CaptureWindow(ctx context.Context, windowID string) (ScreenImage, error)
 }
 
 // 截屏模式。
@@ -662,3 +691,21 @@ const (
 	// 画面里没有蜂群自己的界面。
 	ScreenshotModeHideWindow = "hide_window"
 )
+
+// EncodedImage 是已编码的图片字节（非 base64）。
+type EncodedImage struct {
+	MIME   string
+	Width  int
+	Height int
+	Data   []byte
+}
+
+// ClipboardImage 把位图写入系统剪贴板（截屏默认出口）。
+type ClipboardImage interface {
+	WritePNG(ctx context.Context, img ScreenImage) error
+}
+
+// DraftSink 把截图送进「聊天草稿」等宿主能力；standalone 壳可以不装。
+type DraftSink interface {
+	AcceptDraft(ctx context.Context, img EncodedImage) error
+}

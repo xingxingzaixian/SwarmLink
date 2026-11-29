@@ -27,3 +27,15 @@ func displays() ([]ports.Display, error) {
 func captureDisplay(_ context.Context, _ int, _ bool) (ports.ScreenImage, error) {
 	return ports.ScreenImage{}, fmt.Errorf("%w：本功能目前覆盖 Windows、macOS 与 Linux(X11)", ErrUnsupported)
 }
+
+func captureRegion(_ context.Context, _ int, _ ports.PhysRect) (ports.ScreenImage, error) {
+	return ports.ScreenImage{}, fmt.Errorf("%w：CaptureRegion", ErrUnsupported)
+}
+
+func listWindows(_ context.Context) ([]ports.WindowInfo, error) {
+	return nil, fmt.Errorf("%w：ListWindows", ErrUnsupported)
+}
+
+func captureWindow(_ context.Context, _ string) (ports.ScreenImage, error) {
+	return ports.ScreenImage{}, fmt.Errorf("%w：CaptureWindow", ErrUnsupported)
+}

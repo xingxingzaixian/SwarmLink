@@ -42,6 +42,7 @@ type Tool =
   | 'highlight'
   | 'text'
   | 'mosaic'
+  | 'blur'
   | 'number'
   | 'picker'
 
@@ -68,6 +69,7 @@ type Annotation =
   | ({ kind: 'rect' } & Rect & Stroke)
   | ({ kind: 'ellipse' } & Rect & Stroke)
   | ({ kind: 'mosaic' } & Rect)
+  | ({ kind: 'blur' } & Rect)
   | ({ kind: 'arrow' } & { x1: number; y1: number; x2: number; y2: number } & Stroke)
   | ({ kind: 'line' } & { x1: number; y1: number; x2: number; y2: number } & Stroke)
   | ({ kind: 'pen' } & { points: Pt[] } & Stroke)
@@ -196,6 +198,14 @@ const fatal = ref('')
 const toast = ref('')
 let toastTimer = 0
 
+/** 滚动长截图：Linux 降级隐藏入口。 */
+const scrollSupported =
+  typeof navigator !== 'undefined' && !/linux/i.test(navigator.userAgent || navigator.platform || '')
+/** 是否正处于滚动模式（覆盖层鼠标穿透，靠键盘结束）。 */
+const scrolling = ref(false)
+let scrollTimer = 0
+const SCROLL_TICK_MS = 200
+
 function notify(msg: string): void {
   toast.value = msg
   window.clearTimeout(toastTimer)
@@ -215,6 +225,21 @@ const WIDTHS = [2, 3, 5, 8]
 // ---------------------------------------------------------------------------
 // 模板用的派生值
 // ---------------------------------------------------------------------------
+
+/**
+ * 画布 CSS 尺寸 = 物理像素 / scale（DIP）。
+ * 滚动长图可能高于窗口，靠 overlay overflow 滚动；toPhys 用 getBoundingClientRect 仍正确。
+ */
+const layerSizeStyle = computed(() => {
+  const k = scale.value || 1
+  return {
+    width: `${physW.value / k}px`,
+    height: `${physH.value / k}px`,
+    inset: 'auto',
+    left: '0',
+    top: '0'
+  }
+})
 
 /** 选区边框的样式（DOM 用 DIP，画布用物理像素 —— 这里做一次换算）。 */
 const selBoxStyle = computed(() => {
@@ -463,6 +488,36 @@ function drawMosaic(ctx: CanvasRenderingContext2D, a: Extract<Annotation, { kind
   ctx.restore()
 }
 
+/**
+ * 模糊：先缩到很小再平滑放大（与马赛克同路径，开启插值即成柔和模糊）。
+ * 取样同样走 clean，避免选区外遮罩渗入。
+ */
+function drawBlur(ctx: CanvasRenderingContext2D, a: Extract<Annotation, { kind: 'blur' }>): void {
+  const src = clean.value ?? bgRef.value
+  if (!src) return
+  const r = normalizeRect(a)
+  const w = Math.max(1, r.w)
+  const h = Math.max(1, r.h)
+  const factor = 12
+  const sw = Math.max(1, Math.round(w / factor))
+  const sh = Math.max(1, Math.round(h / factor))
+
+  const tmp = document.createElement('canvas')
+  tmp.width = sw
+  tmp.height = sh
+  const tctx = tmp.getContext('2d')
+  if (!tctx) return
+  tctx.imageSmoothingEnabled = true
+  tctx.imageSmoothingQuality = 'high'
+  tctx.drawImage(src, r.x, r.y, w, h, 0, 0, sw, sh)
+
+  ctx.save()
+  ctx.imageSmoothingEnabled = true
+  ctx.imageSmoothingQuality = 'high'
+  ctx.drawImage(tmp, 0, 0, sw, sh, r.x, r.y, w, h)
+  ctx.restore()
+}
+
 /** 颜色是否偏亮（亮底上的数字要用深色，否则白字白底看不见）。 */
 function isLight(hex: string): boolean {
   const m = /^#([0-9a-f]{6})$/i.exec(hex)
@@ -561,6 +616,9 @@ function drawAnnotation(ctx: CanvasRenderingContext2D, a: Annotation): void {
     }
     case 'mosaic':
       drawMosaic(ctx, a)
+      break
+    case 'blur':
+      drawBlur(ctx, a)
       break
     case 'number':
       drawBadge(ctx, a.x, a.y, a.n, a.color)
@@ -898,6 +956,9 @@ function beginAnnotation(p: Pt): void {
     case 'mosaic':
       draft.value = { kind: 'mosaic', x: p.x, y: p.y, w: 0, h: 0 }
       break
+    case 'blur':
+      draft.value = { kind: 'blur', x: p.x, y: p.y, w: 0, h: 0 }
+      break
     case 'arrow':
       draft.value = { kind: 'arrow', x1: p.x, y1: p.y, x2: p.x, y2: p.y, ...base }
       break
@@ -934,7 +995,7 @@ function beginAnnotation(p: Pt): void {
 function updateDraft(p: Pt): void {
   const d = draft.value
   if (!d) return
-  if (d.kind === 'rect' || d.kind === 'mosaic' || d.kind === 'ellipse') {
+  if (d.kind === 'rect' || d.kind === 'mosaic' || d.kind === 'blur' || d.kind === 'ellipse') {
     d.w = p.x - d.x
     d.h = p.y - d.y
   } else if (d.kind === 'arrow' || d.kind === 'line') {
@@ -950,7 +1011,7 @@ function finishAnnotation(): void {
   draft.value = null
   if (!d) return
   // 忽略误触（点一下就松手）。
-  if (d.kind === 'rect' || d.kind === 'mosaic' || d.kind === 'ellipse') {
+  if (d.kind === 'rect' || d.kind === 'mosaic' || d.kind === 'blur' || d.kind === 'ellipse') {
     if (Math.abs(d.w) < 4 || Math.abs(d.h) < 4) return
     // 反向拖出来的框统一成左上角 + 正的宽高：合成时按矩形裁切，
     // 留着负宽高会在下游多一次「这里会不会是反的」的猜。
@@ -1074,12 +1135,118 @@ function clearSelection(): void {
 }
 
 async function cancel(): Promise<void> {
+  stopScrollLoop()
   try {
     const api = await getApi()
     await api.cancelOverlay()
   } catch {
     // 后端已经把窗口关了；这里失败无所谓。
   }
+}
+
+function stopScrollLoop(): void {
+  if (scrollTimer) {
+    window.clearInterval(scrollTimer)
+    scrollTimer = 0
+  }
+  scrolling.value = false
+}
+
+/** 把 OverlayImage 应用到画布（初次加载与滚动结束后共用）。 */
+async function applyOverlayImage(img: {
+  mime: string
+  width: number
+  height: number
+  scaleFactor: number
+  dataBase64: string
+}): Promise<void> {
+  scale.value = img.scaleFactor || 1
+  physW.value = img.width
+  physH.value = img.height
+
+  const el = new Image()
+  await new Promise<void>((resolve, reject) => {
+    el.onload = () => resolve()
+    el.onerror = () => reject(new Error('底图解码失败'))
+    el.src = `data:${img.mime};base64,${img.dataBase64}`
+  })
+  baseImg.value = el
+
+  for (const c of [bgRef.value, annoRef.value]) {
+    if (!c) continue
+    c.width = physW.value
+    c.height = physH.value
+  }
+  buildClean(el)
+  annotations.value = []
+  redoStack.value = []
+  draft.value = null
+  selection.value = { x: 0, y: 0, w: physW.value, h: physH.value }
+  paintBase()
+  repaintAnnotations()
+}
+
+async function startScroll(): Promise<void> {
+  const sel = selection.value
+  if (!sel || !scrollSupported || scrolling.value) return
+  if (sel.w < 4 || sel.h < 4) {
+    notify('请先框选可滚动区域')
+    return
+  }
+  try {
+    const api = await getApi()
+    await api.beginScroll(displayIndex, sel.x, sel.y, sel.w, sel.h)
+  } catch (e: any) {
+    notify(String(e?.message ?? e) || '无法开始滚动截图')
+    return
+  }
+  scrolling.value = true
+  notify('滚动模式：在选区滚轮 · Enter 完成 · Esc 取消')
+  if (scrollTimer) window.clearInterval(scrollTimer)
+  scrollTimer = window.setInterval(() => {
+    void tickScroll()
+  }, SCROLL_TICK_MS)
+}
+
+async function tickScroll(): Promise<void> {
+  if (!scrolling.value) return
+  try {
+    const api = await getApi()
+    const prev = await api.scrollTick()
+    if (prev.status === 'unchanged') {
+      notify(`没有新内容（${prev.width}×${prev.height}）`)
+    } else {
+      notify(`长图 ${prev.width}×${prev.height}`)
+    }
+  } catch (e: any) {
+    notify(String(e?.message ?? e) || '滚动抓帧失败')
+    await cancelScrollMode()
+  }
+}
+
+async function finishScroll(): Promise<void> {
+  if (!scrolling.value) return
+  stopScrollLoop()
+  try {
+    const api = await getApi()
+    const img = await api.endScroll()
+    await applyOverlayImage(img)
+    notify('滚动完成，可继续标注')
+  } catch (e: any) {
+    scrolling.value = false
+    notify(String(e?.message ?? e) || '结束滚动失败')
+  }
+}
+
+async function cancelScrollMode(): Promise<void> {
+  stopScrollLoop()
+  try {
+    const api = await getApi()
+    await api.cancelScroll()
+  } catch {
+    // 忽略
+  }
+  notify('已取消滚动')
 }
 
 /**
@@ -1205,7 +1372,25 @@ async function pinToScreen(): Promise<void> {
   }
 }
 
+/** Enter /「完成」：无损 PNG 写入剪贴板，不进聊天草稿。 */
 async function finish(): Promise<void> {
+  const sel = selection.value
+  if (!sel || sel.w < 1 || sel.h < 1) return
+  const full = composeFullPng(sel)
+  if (!full) {
+    fatal.value = '导出图片失败'
+    return
+  }
+  try {
+    const api = await getApi()
+    await api.commitClipboard(full.data, full.width, full.height)
+  } catch (e: any) {
+    fatal.value = String(e?.message ?? e) || '复制到剪贴板失败'
+  }
+}
+
+/** Ctrl+Enter /「发到聊天」：按聊天预算压 JPEG 后进草稿。 */
+async function sendToChat(): Promise<void> {
   const sel = selection.value
   if (!sel || sel.w < 1 || sel.h < 1) return
   const fitted = composeFitted(sel)
@@ -1215,9 +1400,9 @@ async function finish(): Promise<void> {
   }
   try {
     const api = await getApi()
-    await api.commitOverlay(fitted.data, fitted.width, fitted.height)
+    await api.commitDraft(fitted.data, fitted.width, fitted.height)
   } catch (e: any) {
-    fatal.value = String(e?.message ?? e) || '提交截图失败'
+    fatal.value = String(e?.message ?? e) || '发送到聊天失败'
   }
 }
 
@@ -1246,6 +1431,7 @@ const TOOL_KEYS: Record<string, Tool> = {
   h: 'highlight',
   t: 'text',
   m: 'mosaic',
+  b: 'blur',
   n: 'number',
   i: 'picker'
 }
@@ -1280,17 +1466,29 @@ function onKey(e: KeyboardEvent): void {
     void saveToFile()
     return
   }
+  // Ctrl+Enter：进聊天草稿（规格默认出口是剪贴板，聊天需显式动作）。
+  if (mod && e.key === 'Enter') {
+    e.preventDefault()
+    if (scrolling.value) return
+    void sendToChat()
+    return
+  }
   if (mod || e.altKey) return
 
   // F3 贴图：与常见截屏工具的习惯一致（按下就把图钉在桌面上）。
   if (e.key === 'F3') {
     e.preventDefault()
+    if (scrolling.value) return
     void pinToScreen()
     return
   }
 
   if (e.key === 'Escape') {
     e.preventDefault()
+    if (scrolling.value) {
+      void cancelScrollMode()
+      return
+    }
     // 有选区 → 先退选区（还能重新框）；没有选区 → 退出整个截屏。
     if (selection.value) clearSelection()
     else void cancel()
@@ -1298,6 +1496,10 @@ function onKey(e: KeyboardEvent): void {
   }
   if (e.key === 'Enter') {
     e.preventDefault()
+    if (scrolling.value) {
+      void finishScroll()
+      return
+    }
     void finish()
     return
   }
@@ -1374,6 +1576,14 @@ onMounted(async () => {
       c.height = physH.value
     }
     buildClean(el)
+    if (img.hasPreset && (img.presetW ?? 0) > 0 && (img.presetH ?? 0) > 0) {
+      selection.value = {
+        x: Math.max(0, img.presetX ?? 0),
+        y: Math.max(0, img.presetY ?? 0),
+        w: Math.min(physW.value, img.presetW ?? 0),
+        h: Math.min(physH.value, img.presetH ?? 0)
+      }
+    }
     paintBase()
     repaintAnnotations()
   } catch (e: any) {
@@ -1392,21 +1602,22 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   window.clearTimeout(toastTimer)
+  stopScrollLoop()
   window.removeEventListener('keydown', onKey)
   window.removeEventListener('resize', onResize)
 })
 </script>
 
 <template>
-  <div class="overlay" @pointerleave="hideMag">
+  <div class="overlay" :class="{ 'is-scrolling': scrolling }" @pointerleave="hideMag">
     <!-- 底图层：抓屏那一刻的画面 + 选区外的变暗 -->
-    <canvas ref="bgRef" class="layer" />
+    <canvas ref="bgRef" class="layer" :style="layerSizeStyle" />
 
     <!-- 交互层：标注画在这上面 -->
     <canvas
       ref="annoRef"
       class="layer layer--top"
-      :style="{ cursor: canvasCursor }"
+      :style="{ ...layerSizeStyle, cursor: canvasCursor }"
       @pointerdown="onDown"
       @pointermove="onMove"
       @pointerup="onUp"
@@ -1463,7 +1674,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- 工具栏 -->
-    <div class="bar" :style="barStyle">
+    <div v-if="!scrolling" class="bar" :style="barStyle">
       <div class="bar__group">
         <button
           class="bar__btn"
@@ -1547,6 +1758,14 @@ onBeforeUnmount(() => {
         </button>
         <button
           class="bar__btn"
+          :class="{ 'is-on': tool === 'blur' }"
+          title="模糊 (B)"
+          @click="tool = 'blur'"
+        >
+          <Icon name="blur" :size="16" />
+        </button>
+        <button
+          class="bar__btn"
           :class="{ 'is-on': tool === 'picker' }"
           title="取色 (I)"
           @click="tool = 'picker'"
@@ -1602,10 +1821,20 @@ onBeforeUnmount(() => {
 
       <!-- 输出：存成文件 / 钉在桌面上。两个都不进聊天，与「完成」并列。 -->
       <div class="bar__group">
-        <button class="bar__btn" title="另存为 (Ctrl+S)" :disabled="!selection" @click="saveToFile">
+        <button
+          v-if="scrollSupported"
+          class="bar__btn"
+          :class="{ 'is-on': scrolling }"
+          :title="scrolling ? '完成滚动 (Enter)' : '滚动长截图'"
+          :disabled="!selection && !scrolling"
+          @click="scrolling ? finishScroll() : startScroll()"
+        >
+          <Icon name="scroll" :size="16" />
+        </button>
+        <button class="bar__btn" title="另存为 (Ctrl+S)" :disabled="!selection || scrolling" @click="saveToFile">
           <Icon name="download" :size="16" />
         </button>
-        <button class="bar__btn" title="贴图 (F3)" :disabled="!selection" @click="pinToScreen">
+        <button class="bar__btn" title="贴图 (F3)" :disabled="!selection || scrolling" @click="pinToScreen">
           <Icon name="pushpin" :size="16" />
         </button>
       </div>
@@ -1616,16 +1845,28 @@ onBeforeUnmount(() => {
         <button class="bar__btn" title="取消 (Esc)" @click="cancel">
           <Icon name="x" :size="16" />
         </button>
-        <button class="bar__btn bar__btn--primary" title="完成 (Enter)" @click="finish">
+        <button
+          class="bar__btn"
+          title="发到聊天 (Ctrl+Enter)"
+          :disabled="!selection"
+          @click="sendToChat"
+        >
+          <Icon name="send" :size="16" />
+        </button>
+        <button class="bar__btn bar__btn--primary" title="复制并完成 (Enter)" @click="finish">
           <Icon name="check" :size="16" />
         </button>
       </div>
     </div>
 
     <!-- 还没选区时的提示 -->
-    <div v-if="!selection && !fatal" class="hint">
+    <div v-if="!selection && !fatal && !scrolling" class="hint">
       按住左键拖动框选区域
-      <span class="hint__keys">Enter 完成 · F3 贴图 · Ctrl+S 保存 · Esc 退出</span>
+      <span class="hint__keys">Enter 复制 · Ctrl+Enter 发聊天 · F3 贴图 · Ctrl+S 保存 · Esc 退出</span>
+    </div>
+    <div v-if="scrolling && !fatal" class="hint">
+      滚动模式：在下方窗口滚轮拼长图
+      <span class="hint__keys">Enter 完成滚动 · Esc 取消滚动</span>
     </div>
 
     <div v-if="toast" class="toast">{{ toast }}</div>
@@ -1639,17 +1880,18 @@ onBeforeUnmount(() => {
   position: relative;
   width: 100%;
   height: 100%;
-  overflow: hidden;
+  overflow: auto;
   /* 覆盖层不需要选中文本；双击也不该选中。 */
   user-select: none;
   cursor: crosshair;
 }
 
+.overlay.is-scrolling {
+  cursor: default;
+}
+
 .layer {
   position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
   display: block;
 }
 

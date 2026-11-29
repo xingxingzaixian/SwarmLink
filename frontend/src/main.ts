@@ -2,8 +2,7 @@ import { createApp } from 'vue'
 import { createPinia } from 'pinia'
 
 import App from './App.vue'
-import PinWindow from './views/PinWindow.vue'
-import ScreenshotOverlay from './views/ScreenshotOverlay.vue'
+import { PinWindow, ScreenshotOverlay } from './shot'
 // 字体先于样式：@font-face 必须在任何用到它的规则之前完成声明
 import './fonts.css'
 import './style.css'

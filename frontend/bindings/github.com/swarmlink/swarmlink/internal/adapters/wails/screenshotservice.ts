@@ -34,33 +34,90 @@ import * as $models from "./models.js";
  * 不依赖抓屏实现的行为。
  * 
  * 抓屏必须先于开窗完成：窗口一旦出现，它自己就会入镜。
+ * 
+ * delaySec > 0 时先等待再抓屏（默认可选 3/5/10）；等待中 CancelOverlay 可取消。
  */
-export function BeginCapture(mode: string): $CancellablePromise<$models.OverlaySessionDTO> {
-    return $Call.ByID(3787750995, mode);
+export function BeginCapture(mode: string, delaySec: number): $CancellablePromise<$models.OverlaySessionDTO> {
+    return $Call.ByID(3787750995, mode, delaySec);
 }
 
 /**
- * CancelOverlay 放弃这次截图。
+ * BeginCaptureDisplay 一键截指定显示器：开覆盖层并把该屏选区预置为整屏。
+ * 
+ * delaySec 语义与 BeginCapture 相同。displayIndex 越界返回错误。
+ */
+export function BeginCaptureDisplay(mode: string, displayIndex: number, delaySec: number): $CancellablePromise<$models.OverlaySessionDTO> {
+    return $Call.ByID(1624876675, mode, displayIndex, delaySec);
+}
+
+/**
+ * BeginCaptureFocusedWindow 一键截焦点窗口：整屏抓取后把选区预置为窗口物理矩形。
+ * 
+ * 平台不支持 ListWindows 时返回 ErrUnsupported（Linux / 尚未实现的平台）。
+ */
+export function BeginCaptureFocusedWindow(mode: string, delaySec: number): $CancellablePromise<$models.OverlaySessionDTO> {
+    return $Call.ByID(617571808, mode, delaySec);
+}
+
+/**
+ * BeginScroll 在当前截图会话上进入选区滚动模式。
+ * 
+ * rect 为该显示器上的物理像素选区。不支持 CaptureRegion 时返回 ErrUnsupported。
+ * 成功后覆盖层进入鼠标穿透，滚轮落到下层窗口。
+ */
+export function BeginScroll(displayIndex: number, x: number, y: number, w: number, h: number): $CancellablePromise<void> {
+    return $Call.ByID(3999738770, displayIndex, x, y, w, h);
+}
+
+/**
+ * CancelOverlay 放弃这次截图（含进行中的延时等待）。
  */
 export function CancelOverlay(): $CancellablePromise<void> {
     return $Call.ByID(4198466804);
 }
 
 /**
+ * CancelScroll 放弃滚动模式，保留进入前的底图。
+ */
+export function CancelScroll(): $CancellablePromise<void> {
+    return $Call.ByID(3540481029);
+}
+
+/**
  * ClosePin 关掉一张贴图（幂等：已经关掉的再关一次不算错）。
+ * 关掉的图进入进程内恢复列表。
  */
 export function ClosePin(id: number): $CancellablePromise<void> {
     return $Call.ByID(4163687433, id);
 }
 
 /**
- * CommitOverlay 提交用户在覆盖层里选好并标注完的结果。
- * 
- * 结果以 base64 JPEG 交上来：裁剪与标注都在前端 Canvas 上完成
- * （同一套代码在三个平台通用），后端只做校验与投递。
+ * CommitClipboard 把覆盖层结果写入系统剪贴板并结束会话；不进聊天草稿。
+ */
+export function CommitClipboard(dataB64: string, width: number, height: number): $CancellablePromise<void> {
+    return $Call.ByID(2236381835, dataB64, width, height);
+}
+
+/**
+ * CommitDraft 把覆盖层结果送进 DraftSink（聊天草稿）并结束会话；不写剪贴板。
+ */
+export function CommitDraft(dataB64: string, width: number, height: number): $CancellablePromise<void> {
+    return $Call.ByID(164182478, dataB64, width, height);
+}
+
+/**
+ * CommitOverlay 兼容旧前端：默认出口改为写入剪贴板（规格 §3.1）。
+ * 新前端应显式调用 CommitClipboard / CommitDraft。
  */
 export function CommitOverlay(dataB64: string, width: number, height: number): $CancellablePromise<void> {
     return $Call.ByID(2467519169, dataB64, width, height);
+}
+
+/**
+ * EndScroll 结束滚动，把拼好的长图写回当前会话该屏底图，供后续标注/出口。
+ */
+export function EndScroll(): $CancellablePromise<$models.OverlayImageDTO> {
+    return $Call.ByID(3535772490);
 }
 
 /**
@@ -102,6 +159,13 @@ export function IsCapturing(): $CancellablePromise<boolean> {
 }
 
 /**
+ * ListClosedPins 返回本进程内关掉的贴图（最新在末尾）。
+ */
+export function ListClosedPins(): $CancellablePromise<$models.ClosedPinDTO[] | null> {
+    return $Call.ByID(1891383458);
+}
+
+/**
  * OverlayReady 覆盖层说「我已经画好第一帧了」。
  * 
  * 这时才把窗口显示出来。窗口若是一创建就显示，用户会看到一块白屏
@@ -109,6 +173,15 @@ export function IsCapturing(): $CancellablePromise<boolean> {
  */
 export function OverlayReady(index: number): $CancellablePromise<void> {
     return $Call.ByID(3753771677, index);
+}
+
+/**
+ * PinBytes 不依赖截图会话，把任意 PNG/JPEG 贴到桌面指定 DIP 位置。
+ * 
+ * 给「从文件 / 恢复列表」用；剪贴板读图仍受平台能力限制，前端有字节即可调它。
+ */
+export function PinBytes(dataB64: string, width: number, height: number, x: number, y: number): $CancellablePromise<number> {
+    return $Call.ByID(2393982652, dataB64, width, height, x, y);
 }
 
 /**
@@ -126,6 +199,13 @@ export function PinOverlay(displayIndex: number, dataB64: string, width: number,
 }
 
 /**
+ * RestoreClosedPin 按 ListClosedPins 的 index 重新打开贴图，并从表中移除。
+ */
+export function RestoreClosedPin(index: number): $CancellablePromise<number> {
+    return $Call.ByID(3771305603, index);
+}
+
+/**
  * SaveOverlay 把截图另存到用户选定的路径。
  * 
  * 与 SendDraft 的区别是它【不】进消息流：用户只是想把这张图存下来。
@@ -134,6 +214,13 @@ export function PinOverlay(displayIndex: number, dataB64: string, width: number,
  */
 export function SaveOverlay(dataB64: string, destPath: string): $CancellablePromise<void> {
     return $Call.ByID(3211105809, dataB64, destPath);
+}
+
+/**
+ * ScrollTick 抓一帧并尝试拼入；返回当前预览。
+ */
+export function ScrollTick(): $CancellablePromise<$models.ScrollPreviewDTO> {
+    return $Call.ByID(813559318);
 }
 
 /**

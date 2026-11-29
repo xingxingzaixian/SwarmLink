@@ -86,6 +86,12 @@ type Deps struct {
 	// 走接口而不是直接 import screencap 适配器：红线 R2 规定适配器之间
 	// 禁止互引，本包要 import 它就等于破坏架构。
 	Capturer ports.ScreenCapturer
+	// Clipboard 是截屏默认出口（写入系统剪贴板）。
+	Clipboard ports.ClipboardImage
+	// Draft 把截图送进聊天草稿；standalone 壳可不注入。
+	Draft ports.DraftSink
+	// Clock 用于延时截屏；测试可注入 Fake。未注入时用真实时间。
+	Clock ports.Clock
 	// Overlay 是「开一个覆盖层窗口」这项壳层能力（由组合根注入实现）。
 	//
 	// 交互式截图要铺一层全屏窗口在每块显示器上，选区与标注都在那层窗口里做。

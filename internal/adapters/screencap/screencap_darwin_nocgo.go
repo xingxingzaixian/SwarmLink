@@ -28,3 +28,15 @@ func displays() ([]ports.Display, error) {
 func captureDisplay(_ context.Context, _ int, _ bool) (ports.ScreenImage, error) {
 	return ports.ScreenImage{}, fmt.Errorf("%w：macOS 构建未启用 cgo（CoreGraphics 无纯 Go 绑定）", ErrUnsupported)
 }
+
+func captureRegion(_ context.Context, _ int, _ ports.PhysRect) (ports.ScreenImage, error) {
+	return ports.ScreenImage{}, fmt.Errorf("%w：macOS 构建未启用 cgo（CaptureRegion）", ErrUnsupported)
+}
+
+func listWindows(_ context.Context) ([]ports.WindowInfo, error) {
+	return nil, fmt.Errorf("%w：macOS 构建未启用 cgo（ListWindows）", ErrUnsupported)
+}
+
+func captureWindow(_ context.Context, _ string) (ports.ScreenImage, error) {
+	return ports.ScreenImage{}, fmt.Errorf("%w：macOS 构建未启用 cgo（CaptureWindow）", ErrUnsupported)
+}
