@@ -187,6 +187,8 @@ const magHex = ref('')
 const magCoord = ref('')
 /** 指针是否落在选区内（决定光标形状）。 */
 const hoverIn = ref(false)
+/** 悬停窗口候选（快速选窗预览）。 */
+const hoverWindow = ref<Rect | null>(null)
 
 /** 窗口尺寸（工具栏贴着选区摆放时要靠它判断上下有没有空间）。 */
 const viewW = ref(window.innerWidth)
@@ -205,6 +207,9 @@ const scrollSupported =
 const scrolling = ref(false)
 let scrollTimer = 0
 const SCROLL_TICK_MS = 200
+let scrollErrStreak = 0
+let hoverFetchAt = 0
+const HOVER_FETCH_MS = 90
 
 function notify(msg: string): void {
   toast.value = msg
@@ -243,7 +248,7 @@ const layerSizeStyle = computed(() => {
 
 /** 选区边框的样式（DOM 用 DIP，画布用物理像素 —— 这里做一次换算）。 */
 const selBoxStyle = computed(() => {
-  const s = selection.value
+  const s = selection.value ?? hoverWindow.value
   if (!s) return {}
   const k = scale.value
   return {
@@ -256,7 +261,7 @@ const selBoxStyle = computed(() => {
 
 /** 选区尺寸标签（给用户看截到多大，单位是物理像素 = 输出图的真实像素）。 */
 const selSizeText = computed(() => {
-  const s = selection.value
+  const s = selection.value ?? hoverWindow.value
   if (!s) return ''
   return `${Math.round(s.w)} × ${Math.round(s.h)}`
 })
@@ -673,6 +678,7 @@ function drawMag(p: Pt): void {
 function hideMag(): void {
   mag.value = null
   hoverIn.value = false
+  hoverWindow.value = null
 }
 
 /** 指针一动就更新放大镜位置、坐标与色值。 */
@@ -791,9 +797,28 @@ function stealFocus(): void {
 }
 
 function startSelection(p: Pt): void {
+  hoverWindow.value = null
   selection.value = { x: p.x, y: p.y, w: 0, h: 0 }
   drag.value = { kind: 'select', start: p }
   paintBase()
+}
+
+async function updateHoverWindow(p: Pt): Promise<void> {
+  if (scrolling.value || tool.value !== 'select' || drag.value || selection.value) return
+  const now = Date.now()
+  if (now - hoverFetchAt < HOVER_FETCH_MS) return
+  hoverFetchAt = now
+  try {
+    const api = await getApi()
+    const hit = await api.hoverWindow(displayIndex, Math.round(p.x), Math.round(p.y))
+    if (!hit.found || hit.w < 1 || hit.h < 1) {
+      hoverWindow.value = null
+      return
+    }
+    hoverWindow.value = { x: hit.x, y: hit.y, w: hit.w, h: hit.h }
+  } catch {
+    hoverWindow.value = null
+  }
 }
 
 function onDown(e: PointerEvent): void {
@@ -812,6 +837,13 @@ function onDown(e: PointerEvent): void {
   }
 
   if (tool.value === 'select') {
+    // 快速选窗：悬停高亮后单击即锁定，不必再拖框。
+    if (!selection.value && hoverWindow.value) {
+      selection.value = { ...hoverWindow.value }
+      hoverWindow.value = null
+      paintBase()
+      return
+    }
     // 在选区内按下 = 整体平移；在外按下 = 重新框选。
     if (selection.value && inSelection(p)) {
       drag.value = { kind: 'move', start: p, origin: { ...selection.value } }
@@ -880,6 +912,7 @@ function onMove(e: PointerEvent): void {
     applyDrag(p)
     return
   }
+  void updateHoverWindow(p)
   hoverIn.value = tool.value === 'select' && inSelection(p)
   if (draft.value) {
     updateDraft(p)
@@ -1056,6 +1089,9 @@ function openTextBox(p: Pt): void {
 
 /** 敲字就重算尺寸：输入框跟着文字长，而不是固定宽度里横向滚动。 */
 watch(textValue, fitTextBox)
+watch(tool, (t) => {
+  if (t !== 'select') hoverWindow.value = null
+})
 
 function commitText(): void {
   const box = textBox.value
@@ -1131,6 +1167,7 @@ function selectAll(): void {
 
 function clearSelection(): void {
   selection.value = null
+  hoverWindow.value = null
   paintBase()
 }
 
@@ -1150,6 +1187,7 @@ function stopScrollLoop(): void {
     scrollTimer = 0
   }
   scrolling.value = false
+  scrollErrStreak = 0
 }
 
 /** 把 OverlayImage 应用到画布（初次加载与滚动结束后共用）。 */
@@ -1201,6 +1239,8 @@ async function startScroll(): Promise<void> {
     return
   }
   scrolling.value = true
+  scrollErrStreak = 0
+  hoverWindow.value = null
   notify('滚动模式：在选区滚轮 · Enter 完成 · Esc 取消')
   if (scrollTimer) window.clearInterval(scrollTimer)
   scrollTimer = window.setInterval(() => {
@@ -1218,9 +1258,15 @@ async function tickScroll(): Promise<void> {
     } else {
       notify(`长图 ${prev.width}×${prev.height}`)
     }
+    scrollErrStreak = 0
   } catch (e: any) {
-    notify(String(e?.message ?? e) || '滚动抓帧失败')
-    await cancelScrollMode()
+    scrollErrStreak++
+    notify(
+      scrollErrStreak >= 3
+        ? `滚动抓帧失败，已退出：${String(e?.message ?? e) || '未知错误'}`
+        : `滚动抓帧失败（重试 ${scrollErrStreak}/3）：${String(e?.message ?? e) || '未知错误'}`
+    )
+    if (scrollErrStreak >= 3) await cancelScrollMode()
   }
 }
 
@@ -1626,7 +1672,7 @@ onBeforeUnmount(() => {
     />
 
     <!-- 选区边框与八个控制点（用 DOM 画：边框、尺寸标签、缩放手柄都是它更省事） -->
-    <div v-if="selection" class="sel" :style="selBoxStyle">
+    <div v-if="selection || hoverWindow" class="sel" :style="selBoxStyle">
       <div class="sel__tag">{{ selSizeText }}</div>
     </div>
     <template v-if="selection && tool === 'select'">

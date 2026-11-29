@@ -202,6 +202,17 @@ export interface HostingUsageDTO {
 }
 
 /**
+ * HoverWindowDTO 是「当前鼠标位置可快速选中的窗口候选」。
+ */
+export interface HoverWindowDTO {
+    "found": boolean;
+    "x": number;
+    "y": number;
+    "w": number;
+    "h": number;
+}
+
+/**
  * MessageDTO 是消息的对外表示。
  */
 export interface MessageDTO {

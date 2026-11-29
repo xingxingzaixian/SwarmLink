@@ -595,6 +595,15 @@ export interface ScrollPreview {
   status: 'extended' | 'unchanged' | string
 }
 
+/** 悬停快速选窗候选（物理像素，相对当前显示器）。 */
+export interface HoverWindow {
+  found: boolean
+  x: number
+  y: number
+  w: number
+  h: number
+}
+
 /**
  * 局域网更新的阶段。
  *
@@ -1095,6 +1104,8 @@ export interface SwarmApi {
   endScroll(): Promise<OverlayImage>
   /** 放弃滚动，保留进入前的底图。 */
   cancelScroll(): Promise<void>
+  /** 查询鼠标所在位置的窗口候选（悬停快速选窗）。 */
+  hoverWindow(displayIndex: number, x: number, y: number): Promise<HoverWindow>
   /**
    * 把输入框里的截图草稿发成一条图片消息。
    *

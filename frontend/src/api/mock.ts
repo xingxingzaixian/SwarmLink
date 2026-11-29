@@ -1033,6 +1033,9 @@ export function createMockApi(): SwarmApi {
     async cancelScroll() {
       // 空实现
     },
+    async hoverWindow() {
+      return { found: false, x: 0, y: 0, w: 0, h: 0 }
+    },
     async saveOverlay() {
       // 空实现：mock 里没有真文件系统
     },

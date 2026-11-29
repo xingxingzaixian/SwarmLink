@@ -2,6 +2,7 @@ package shotcore
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/swarmlink/swarmlink/internal/domain/ports"
@@ -55,6 +56,11 @@ func (s *ScrollSession) Tick(ctx context.Context) (ports.ScreenImage, ScrollStat
 	}
 	prev, done, err := s.stitch.Ingest(frame)
 	if err != nil {
+		// 轻微动态（光标闪烁/进度条跳动）会让“完整重叠”判定失败，
+		// 这里按「无新增」处理，避免把滚动模式直接打断。
+		if errors.Is(err, ErrNoOverlap) {
+			return s.stitch.Result(), ScrollStatusUnchanged, nil
+		}
 		return ports.ScreenImage{}, 0, err
 	}
 	if done {

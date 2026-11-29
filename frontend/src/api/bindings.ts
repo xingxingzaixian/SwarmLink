@@ -332,6 +332,11 @@ export const realApi: SwarmApi = {
   cancelScroll: async () => {
     await ScreenshotService.CancelScroll()
   },
+  hoverWindow: async (displayIndex, x, y) => {
+    const svc = ScreenshotService as any
+    if (typeof svc.HoverWindow === 'function') return svc.HoverWindow(displayIndex, x, y)
+    return { found: false, x: 0, y: 0, w: 0, h: 0 }
+  },
   saveOverlay: async (dataB64, destPath) => {
     await ScreenshotService.SaveOverlay(dataB64, destPath)
   },

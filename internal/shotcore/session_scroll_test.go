@@ -85,3 +85,21 @@ func TestScrollSessionIdenticalTickUnchanged(t *testing.T) {
 		t.Fatalf("status=%v want Unchanged", status)
 	}
 }
+
+func TestScrollSessionNoOverlapTreatedAsUnchanged(t *testing.T) {
+	seed := rgba(2, 4, 10)
+	// 与 seed 完全无重叠（原实现会报 ErrNoOverlap）。
+	cap := &stubCapturer{frames: []ports.ScreenImage{rgba(2, 4, 77)}}
+	sess := shotcore.NewScrollSession(cap, 0, ports.PhysRect{X: 0, Y: 0, W: 2, H: 4})
+	_ = sess.Start(seed)
+	prev, status, err := sess.Tick(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status != shotcore.ScrollStatusUnchanged {
+		t.Fatalf("status=%v want Unchanged", status)
+	}
+	if prev.Height != seed.Height || prev.Width != seed.Width {
+		t.Fatalf("preview %dx%d want %dx%d", prev.Width, prev.Height, seed.Width, seed.Height)
+	}
+}

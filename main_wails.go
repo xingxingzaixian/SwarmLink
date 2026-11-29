@@ -478,7 +478,7 @@ func main() {
 			if services.Screenshot.IsCapturing() {
 				return
 			}
-			if _, err := services.Screenshot.BeginCapture(ports.ScreenshotModeHideWindow, 0); err != nil {
+			if _, err := services.Screenshot.BeginCapture(ports.ScreenshotModeKeepWindow, 0); err != nil {
 				slog.Warn("全局热键截屏失败", "err", err)
 			}
 		},

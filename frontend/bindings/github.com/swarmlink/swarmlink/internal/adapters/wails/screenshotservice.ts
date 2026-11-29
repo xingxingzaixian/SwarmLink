@@ -148,6 +148,15 @@ export function GetPinImage(id: number): $CancellablePromise<$models.PinImageDTO
 }
 
 /**
+ * HoverWindow 返回鼠标所在物理像素点对应的窗口候选（用于悬停快速选窗）。
+ * 
+ * 结果坐标是相对当前显示器的物理像素矩形；找不到时 Found=false。
+ */
+export function HoverWindow(displayIndex: number, px: number, py: number): $CancellablePromise<$models.HoverWindowDTO> {
+    return $Call.ByID(2725179460, displayIndex, px, py);
+}
+
+/**
  * IsCapturing 报告当前是否有交互式截图会话在进行。
  * 
  * 全局截屏热键要靠它拦住重入：BeginCapture 一进来就会先关掉旧会话

@@ -43,6 +43,7 @@ export type {
     GroupMemberDTO,
     HostingResultDTO,
     HostingUsageDTO,
+    HoverWindowDTO,
     MessageDTO,
     OverlayDisplayDTO,
     OverlayImageDTO,

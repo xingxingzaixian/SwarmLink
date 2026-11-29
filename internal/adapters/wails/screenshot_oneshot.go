@@ -49,6 +49,62 @@ func (s *ScreenshotService) BeginCaptureDisplay(mode string, displayIndex, delay
 	return dto, nil
 }
 
+// HoverWindow 返回鼠标所在物理像素点对应的窗口候选（用于悬停快速选窗）。
+//
+// 结果坐标是相对当前显示器的物理像素矩形；找不到时 Found=false。
+func (s *ScreenshotService) HoverWindow(displayIndex, px, py int) (HoverWindowDTO, error) {
+	if s.d.Capturer == nil {
+		return HoverWindowDTO{}, fmt.Errorf("截屏功能不可用")
+	}
+	s.mu.Lock()
+	if s.session == nil {
+		s.mu.Unlock()
+		return HoverWindowDTO{}, fmt.Errorf("截图会话已结束")
+	}
+	if displayIndex < 0 || displayIndex >= len(s.session.displays) {
+		s.mu.Unlock()
+		return HoverWindowDTO{}, fmt.Errorf("显示器序号越界")
+	}
+	displays := append([]ports.Display(nil), s.session.displays...)
+	s.mu.Unlock()
+
+	wins, err := s.d.Capturer.ListWindows(context.Background())
+	if err != nil {
+		return HoverWindowDTO{}, err
+	}
+	// 多窗口重叠时优先选面积更小的那层（通常是上层窗口），并优先焦点窗口。
+	best := -1
+	bestArea := 0
+	bestFocused := false
+	for i := range wins {
+		dispIdx, local := mapWindowToDisplay(displays, wins[i].Phys)
+		if dispIdx != displayIndex {
+			continue
+		}
+		if px < local.X || px >= local.X+local.W || py < local.Y || py >= local.Y+local.H {
+			continue
+		}
+		area := local.W * local.H
+		focused := wins[i].Focused
+		if best < 0 || (focused && !bestFocused) || (focused == bestFocused && area < bestArea) {
+			best = i
+			bestArea = area
+			bestFocused = focused
+		}
+	}
+	if best < 0 {
+		return HoverWindowDTO{Found: false}, nil
+	}
+	_, local := mapWindowToDisplay(displays, wins[best].Phys)
+	return HoverWindowDTO{
+		Found: true,
+		X:     local.X,
+		Y:     local.Y,
+		W:     local.W,
+		H:     local.H,
+	}, nil
+}
+
 // BeginCaptureFocusedWindow 一键截焦点窗口：整屏抓取后把选区预置为窗口物理矩形。
 //
 // 平台不支持 ListWindows 时返回 ErrUnsupported（Linux / 尚未实现的平台）。

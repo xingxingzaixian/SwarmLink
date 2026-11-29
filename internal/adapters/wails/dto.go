@@ -600,6 +600,15 @@ type OverlayImageDTO struct {
 	PresetH   int  `json:"presetH"`
 }
 
+// HoverWindowDTO 是「当前鼠标位置可快速选中的窗口候选」。
+type HoverWindowDTO struct {
+	Found bool `json:"found"`
+	X     int  `json:"x"`
+	Y     int  `json:"y"`
+	W     int  `json:"w"`
+	H     int  `json:"h"`
+}
+
 // PinImageDTO 是一张贴图的内容（贴图窗口按 id 取自己的那一张）。
 type PinImageDTO struct {
 	// MIME 是图片类型（PNG 或 JPEG，按字节头嗅探得出）。
