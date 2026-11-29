@@ -31,3 +31,6 @@ frontend/dist/
 .vscode/
 test/
 plan/
+
+# Brainstorm / agent local artifacts
+.superpowers/
