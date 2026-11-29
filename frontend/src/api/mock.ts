@@ -1677,8 +1677,8 @@ export function createMockApi(): SwarmApi {
         running: true,
         port: 39080,
         urls: ['http://192.168.1.20:39080/'],
-        version: '0.1.7',
-        fileName: 'swarmlink-0.1.7-installer.exe',
+        version: '0.1.8',
+        fileName: 'swarmlink-0.1.8-installer.exe',
         size: 40 * 1024 * 1024,
         sha256: '9f2c1d4ab6e05c7381a9f6d2b4708ce13d5a92f6b07c4e3182ad6f95c0b7e2d4',
         error: ''
