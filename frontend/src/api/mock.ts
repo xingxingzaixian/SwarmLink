@@ -962,7 +962,7 @@ export function createMockApi(): SwarmApi {
     async setActiveConversation() {
       // 空实现：mock 里没有提示决策，收下即可
     },
-    async beginCapture(_mode?: string, _delaySec?: number) {
+    async beginCapture(_mode: string, _delaySec?: number) {
       // mock 里没有真的屏幕可抓，也不该真的弹窗（也就不需要最小化主窗口）。
       // 返回一块「假显示器」让调用方能走通流程。
       return {
@@ -980,7 +980,7 @@ export function createMockApi(): SwarmApi {
         ]
       }
     },
-    async beginCaptureDisplay(mode?: string, _displayIndex?: number, delaySec?: number) {
+    async beginCaptureDisplay(mode: string, _displayIndex: number, delaySec?: number) {
       return this.beginCapture(mode, delaySec)
     },
     async beginCaptureFocusedWindow() {
