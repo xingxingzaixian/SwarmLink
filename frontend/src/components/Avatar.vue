@@ -48,14 +48,14 @@ function hash(s: string): number {
   return h
 }
 
-const tones = computed(() => PALETTE[hash(props.seed || props.name) % PALETTE.length])
+const toneIdx = computed(() => hash(props.seed || props.name) % PALETTE.length)
 
 /** 中文取首字，拉丁取首字母大写；都没有则退回问号。 */
 const label = computed(() => {
   const s = (props.name || '').trim()
   if (!s) return '?'
   const ch = s[0]
-  return /[a-z]/i.test(ch) ? ch.toUpperCase() : ch
+  return ch
 })
 
 const radius = computed(() =>
@@ -68,12 +68,11 @@ const dotSize = computed(() => Math.max(9, Math.round(props.size * 0.28)))
 <template>
   <div
     class="avatar"
-    :class="{ ring: active }"
+    :class="['tone-' + toneIdx, { ring: active }]" 
     :style="{
       width: size + 'px',
       height: size + 'px',
       borderRadius: radius,
-      background: `linear-gradient(135deg, ${tones[0]}, ${tones[1]})`,
       fontSize: Math.round(size * 0.42) + 'px'
     }"
   >
@@ -92,6 +91,15 @@ const dotSize = computed(() => Math.max(9, Math.round(props.size * 0.28)))
 </template>
 
 <style scoped>
+.avatar.tone-0 { background: linear-gradient(135deg, oklch(64% 0.15 255), oklch(55% 0.16 258)); }
+.avatar.tone-1 { background: linear-gradient(135deg, oklch(62% 0.15 275), oklch(53% 0.16 278)); }
+.avatar.tone-2 { background: linear-gradient(135deg, oklch(64% 0.15 300), oklch(55% 0.16 303)); }
+.avatar.tone-3 { background: linear-gradient(135deg, oklch(66% 0.16 340), oklch(56% 0.17 343)); }
+.avatar.tone-4 { background: linear-gradient(135deg, oklch(65% 0.16 15), oklch(55% 0.17 18)); }
+.avatar.tone-5 { background: linear-gradient(135deg, oklch(72% 0.14 70), oklch(62% 0.15 72)); }
+.avatar.tone-6 { background: linear-gradient(135deg, oklch(64% 0.12 195), oklch(54% 0.13 198)); }
+.avatar.tone-7 { background: linear-gradient(135deg, oklch(62% 0.03 255), oklch(52% 0.03 255)); }
+
 .avatar {
   position: relative;
   flex: 0 0 auto;
@@ -145,4 +153,28 @@ const dotSize = computed(() => Math.max(9, Math.round(props.size * 0.28)))
 .state.off {
   background: var(--text-muted);
 }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 </style>

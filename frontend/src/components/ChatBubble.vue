@@ -354,20 +354,20 @@ async function openFileLocation() {
 
 <template>
   <div class="row" :class="{ out, tail, anchor }" :title="stateText">
-    <!-- 自己的消息显示"我"字头像 -->
-    <div v-if="out" class="ava self-avatar" :class="{ hidden: !tail }">我</div>
+    <!-- 方案 B：群聊本人显示小圆头像（B6），单聊本人不带头像（B1） -->
+    <div v-if="out && showSender" class="ava self-avatar" :class="{ hidden: !tail }">我</div>
     <Avatar
-      v-else
+      v-else-if="!out"
       class="ava"
       :class="{ hidden: !tail }"
       :seed="senderSeed || message.senderId"
       :name="senderName"
-      :size="32"
+      :size="28"
       :online="null"
     />
 
     <div class="col">
-      <div v-if="showSender && !out && first" class="who">{{ senderName }}</div>
+      <div v-if="!out && first" class="who">{{ senderName }} · {{ time }}</div>
 
       <div
         class="bubble"
@@ -474,18 +474,15 @@ async function openFileLocation() {
         </div>
       </div>
 
-      <!-- 时间与送达状态都放在气泡【外面】。放里面有两个问题：
-           正文会被挤出一条对不齐的窄行；而自己的气泡是深色渐变，
-           时间戳在那里只能靠调透明度凑对比度。 -->
-      <div class="meta">
-        <span class="stamp">{{ time }}</span>
+      <!-- 方案 B：对方时间已在上行 who 中；本人气泡下方显示送达状态小字与异常提示 -->
+      <div v-if="out" class="meta" :class="{ 'meta--err': message.state === 'failed' }">
         <span v-if="pendingText" class="pending">{{ pendingText }}</span>
-        <Icon
-          v-if="stateIcon"
-          :name="stateIcon"
-          :size="12"
-          :class="['state', message.state]"
-        />
+        <template v-if="message.state === 'delivered' || message.state === 'sent'">
+          <span class="state-ok">{{ message.state === 'delivered' ? '已送达' : '已发送' }}</span>
+          <Icon v-if="message.state === 'delivered'" name="check" :size="11" class="state-check" />
+        </template>
+        <span v-else-if="message.state === 'pending'" class="state-pending">发送中</span>
+        <span v-else-if="message.state === 'failed'" class="state-failed">发送失败，重连后重试</span>
       </div>
     </div>
 
@@ -884,4 +881,35 @@ async function openFileLocation() {
     opacity: 0.9;
   }
 }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 </style>

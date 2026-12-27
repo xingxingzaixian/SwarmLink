@@ -18,7 +18,6 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { Window } from '@wailsio/runtime'
 
-import Icon from '../components/Icon.vue'
 import { getApi } from '../api'
 import { saveFile } from '../api/dialog'
 
@@ -156,20 +155,16 @@ onBeforeUnmount(() => {
     <!-- 图片本身就是拖动区：--wails-draggable 由 Wails 运行时识别。 -->
     <img v-if="src" class="pin__img" :src="src" alt="贴图" style="--wails-draggable: drag" />
 
-    <!-- 工具条：只在鼠标移上来时出现，平时让图片独占窗口。 -->
+    <!-- 工具条（B4 PinHoverBar）：鼠标移上来时出现在图片底部居中，平时隐藏不挡图。 -->
     <div v-if="src" class="pin__bar" :class="{ 'is-on': hover }">
-      <button class="pin__btn" title="缩小" @click="applyZoom(zoom - 0.1)">−</button>
+      <button class="pin__btn" title="缩小" aria-label="缩小" @click="applyZoom(zoom - 0.1)">−</button>
       <button class="pin__btn pin__btn--wide" title="恢复原始大小" @click="applyZoom(1)">
         {{ zoomText }}
       </button>
-      <button class="pin__btn" title="放大" @click="applyZoom(zoom + 0.1)">+</button>
+      <button class="pin__btn" title="放大" aria-label="放大" @click="applyZoom(zoom + 0.1)">+</button>
       <span class="pin__sep" />
-      <button class="pin__btn" title="另存为 (Ctrl+S)" @click="saveAs">
-        <Icon name="download" :size="14" />
-      </button>
-      <button class="pin__btn" title="关闭 (Esc)" @click="close">
-        <Icon name="x" :size="14" />
-      </button>
+      <button class="pin__btn pin__btn--save" title="另存为 (Ctrl+S)" @click="saveAs">另存</button>
+      <button class="pin__btn pin__btn--close" title="关闭 (Esc)" @click="close">关闭</button>
     </div>
 
     <div v-if="toast" class="pin__toast">{{ toast }}</div>
@@ -195,35 +190,39 @@ onBeforeUnmount(() => {
 
 .pin__img {
   display: block;
+  box-sizing: border-box;
   width: 100%;
   height: 100%;
   object-fit: fill;
   cursor: move;
-  /* 一圈窄阴影，总宽约 5px：内侧 2px 亮晕 + 外侧 3px 暗影。
-     全部用 blur 而不是 0 0 0 Npx 的实心环 —— 实心环是硬边，看起来像相框。
-     亮晕叠在最上层：黑色壁纸 / 深色窗口上黑色阴影看不见，靠它勾出边界；
-     暗影从图边就开始铺（不是从 2px 之外开始），否则浅色桌面上图与阴影之间
-     会空出一道缝，像图浮在半空。 */
+  border: 1.5px solid rgba(22, 163, 74, 0.65);
+  border-radius: 4px;
+  /* 一圈窄阴影：绿色细勾边之外保留柔和暗影，浅色与深色桌面都能看清边界。 */
   box-shadow:
-    0 0 2px rgba(255, 255, 255, 0.8),
-    0 0 4px 1px rgba(0, 0, 0, 0.65);
+    0 5px 14px rgba(23, 53, 36, 0.14),
+    0 0 4px 1px rgba(0, 0, 0, 0.35);
 }
 
-/* 工具条：贴在图片右上角，半透明底，不抢图片的注意力。 */
+/* B4 PinHoverBar：贴在图片底部居中的浅色胶囊（#F7FAF7 底、8px 圆角），hover 时出现。
+   浮在图片内侧而不增加窗口高度，保持与后端 pinShadowPad 的窗口尺寸约定不变。 */
 .pin__bar {
   position: absolute;
-  /* 相对窗口定位，所以要跳过四周的阴影留白。 */
-  top: calc(var(--pin-pad) + 6px);
-  right: calc(var(--pin-pad) + 6px);
+  bottom: calc(var(--pin-pad) + 10px);
+  left: 50%;
+  transform: translateX(-50%);
   display: flex;
   align-items: center;
-  gap: 2px;
-  padding: 3px 4px;
-  border-radius: 7px;
-  background: rgba(24, 24, 28, 0.9);
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.4);
+  gap: 4px;
+  height: 28px;
+  padding: 0 8px;
+  box-sizing: border-box;
+  border: 1px solid #dbe5e0;
+  border-radius: 8px;
+  background: #f7faf7;
+  box-shadow: 0 4px 12px rgba(23, 53, 36, 0.14);
   opacity: 0;
   transition: opacity 0.12s ease;
+  white-space: nowrap;
 }
 
 .pin__bar.is-on {
@@ -235,31 +234,48 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   min-width: 22px;
-  height: 22px;
+  height: 24px;
   padding: 0 4px;
   border: none;
-  border-radius: 4px;
+  border-radius: 5px;
   background: transparent;
-  color: rgba(255, 255, 255, 0.88);
-  font-size: 13px;
+  color: #182622;
+  font-size: 12px;
+  font-weight: 600;
   line-height: 1;
   cursor: pointer;
 }
 
 .pin__btn:hover {
-  background: rgba(255, 255, 255, 0.14);
+  background: #e8f2ec;
 }
 
 .pin__btn--wide {
   font-family: var(--font-mono);
   font-size: 10px;
+  font-weight: 500;
+}
+
+.pin__btn--save {
+  font-size: 10px;
+  font-weight: 400;
+  color: #5c7068;
+}
+
+.pin__btn--close {
+  font-size: 10px;
+  font-weight: 400;
+  color: #dc2626;
+}
+
+.pin__btn--close:hover {
+  background: #fee2e2;
 }
 
 .pin__sep {
   width: 1px;
-  height: 14px;
-  margin: 0 2px;
-  background: rgba(255, 255, 255, 0.16);
+  height: 12px;
+  background: #dbe5e0;
 }
 
 .pin__toast,

@@ -67,24 +67,37 @@ watch(
 
 <template>
   <section class="side">
-    <!-- 两个等宽标签页（下划线指示选中）。主题开关不在这里 ——
-         它属于「整个窗口」而不属于右栏，已挪到聊天区顶栏。 -->
-    <div class="tabs" role="tablist">
+    <!-- 抽屉头：标题 + 显式收起按钮。收起后由聊天区顶栏的「详情与传输」按钮重新打开，
+         因此宽屏与窄屏覆盖态（A-R1 / A-R2）共用同一个入口。 -->
+    <div class="drawer-head">
+      <span class="drawer-title">{{ isGroup ? '群信息' : '详情与传输' }}</span>
       <button
-        class="tab"
+        class="icon-btn mini-close"
+        title="收起详情面板"
+        aria-label="收起详情面板"
+        @click="ui.closeSide()"
+      >
+        <Icon name="x" :size="16" />
+      </button>
+    </div>
+
+    <!-- 「资料 / 传输」分段页签（传输页仅在单聊可用时显示，与源码口径一致） -->
+    <div class="seg-tabs" role="tablist" aria-label="资料与传输切换">
+      <button
+        class="seg-btn"
         role="tab"
         :aria-selected="mode === 'info'"
-        :class="{ active: mode === 'info' }"
+        :class="{ on: mode === 'info' }"
         @click="ui.focusInfo()"
       >
         资料
       </button>
       <button
         v-if="canTransfer"
-        class="tab"
+        class="seg-btn"
         role="tab"
         :aria-selected="mode === 'transfer'"
-        :class="{ active: mode === 'transfer' }"
+        :class="{ on: mode === 'transfer' }"
         @click="ui.focusTransfer()"
       >
         传输
@@ -110,12 +123,6 @@ watch(
            否则 job 到达前的那一帧会闪出一句不同的提示。 -->
       <TransferList v-else :jobs="jobs" />
     </div>
-
-    <footer v-if="canTransfer && mode === 'transfer'" class="side-foot">
-      <button class="btn btn-ghost btn-block" @click="ui.focusInfo()">
-        <Icon name="back" :size="14" />返回资料
-      </button>
-    </footer>
   </section>
 </template>
 
@@ -124,31 +131,94 @@ watch(
   position: relative;
   display: flex;
   flex-direction: column;
+  height: 100%;
   min-height: 0;
-  background: var(--bg-panel);
+  min-width: 0;
+  background: var(--bg-base);
   border-left: 1px solid var(--divider);
 }
 
-/* 标签页的按钮形态：全局 .tab 是按 div 写的，这里补齐按钮语义所需的复位
-   （宽度靠 flex:1，点击区整块，键盘可 Tab） */
-.tab {
-  border: 0;
-  background: none;
-  cursor: pointer;
+.drawer-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: var(--head-h);
+  padding: 4px 16px 0 20px;
+  border-bottom: 0;
+}
+
+.drawer-title {
+  font-family: var(--font-body);
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.mini-close {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  color: var(--text-secondary);
+}
+
+.mini-close:hover {
+  border-radius: 50%;
+}
+
+.seg-tabs {
+  flex: 0 0 auto;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  margin: 10px 16px 2px;
+  padding: 4px;
+  border-radius: 12px;
+  background: var(--bg-sunken);
+}
+
+/* 只有「资料」一个页签时也撑满整行，不塌半边 */
+.seg-btn:only-child {
+  grid-column: 1 / -1;
+}
+
+.seg-btn {
+  height: 32px;
+  border-radius: 9px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 6px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  transition: background var(--dur-1) var(--ease), color var(--dur-1) var(--ease),
+    box-shadow var(--dur-1) var(--ease);
+}
+
+.seg-btn:hover:not(.on) {
+  color: var(--text-primary);
+}
+
+.seg-btn.on {
+  background: var(--bg-panel);
+  color: var(--accent-strong);
+  font-weight: 600;
+  box-shadow: 0 1px 4px rgb(24 38 30 / 0.08);
+}
+
+.seg-btn .count {
+  min-width: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  font-size: 11px;
+  line-height: 18px;
 }
 
 .side-body {
   flex: 1 1 auto;
   min-height: 0;
-}
-
-.side-foot {
-  flex: 0 0 auto;
-  padding: 10px 14px;
-  border-top: 1px solid var(--divider);
 }
 </style>

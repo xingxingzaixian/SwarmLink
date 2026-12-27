@@ -147,7 +147,7 @@ const CATS: Cat[] = [
     key: 'diag',
     label: '部署自检',
     icon: 'activity',
-    desc: '两条前置条件只能靠改网段规划来修，软件无能为力。'
+    desc: '自检会真实发起一轮种子探测与目录拉取（最坏约 3 秒），用于定位「跨网段发现不到人」。'
   }
 ]
 
@@ -660,10 +660,148 @@ function seedStatus(row: SeedRow): { kind: SeedRowKind; label: string; title: st
   return { kind: 'bad', label: `失败 ${d.failCount} 次`, title: '正在退避，稍后自动重试' }
 }
 
-/** 把种子列表压成一行（失败次数只在 >0 时才值得占版面）。 */
-function seedLine(s: { addr: string; failCount: number }): string {
-  return s.failCount > 0 ? `${s.addr}（失败 ${s.failCount} 次）` : s.addr
+// ---------------------------------------------------------------- 部署自检（B3 三卡 + 明细表）
+
+type CheckPillTone = 'ok' | 'err' | 'idle'
+
+interface CheckCard {
+  key: string
+  title: string
+  pillText: string
+  pillTone: CheckPillTone
+  body: string
 }
+
+const checkCards = computed<CheckCard[]>(() => {
+  const r = selfCheck.value
+  const p1: CheckCard = {
+    key: 'P-1',
+    title: '种子 IP 间 TCP 直连（三层可达）',
+    pillText: '待自检',
+    pillTone: 'idle',
+    body: '本轮通过种子学到跨网段目录即视为通过；若失败则跨网段发现不可用，只能排查路由/防火墙。'
+  }
+  const p2: CheckCard = {
+    key: 'P-2',
+    title: '各网段地址段不得重叠',
+    pillText: '待自检',
+    pillTone: 'idle',
+    body: '核对 peers.subnet 与种子子网，防止相同子网出现在不同网段（不能都用 192.168.1.0/24）。'
+  }
+  const p3: CheckCard = {
+    key: 'P-3',
+    title: '服务端增强可达性（可选项）',
+    pillText: server.value?.state === 'connected' ? '当前已连接' : '信息项（可选）',
+    pillTone: server.value?.state === 'connected' ? 'ok' : 'idle',
+    body: '不影响 P2P 直连可用性；只说明少了跨网段实时消息兜底、离线转发与内容托管的增强路径。'
+  }
+
+  if (checking.value) {
+    p1.pillText = '自检中…'
+    p1.body = '正在通过种子真实探测并拉取跨网段目录（最坏约 3 秒），请稍候…'
+  } else if (r) {
+    if (!r.performed) {
+      p1.pillText = '未执行'
+      p1.body = r.p1Detail || '未配置种子，单网段部署无需自检。'
+      p2.body = r.p2Detail || '未配置种子，本轮未做跨网段地址段核对；单网段部署不受地址重叠影响。'
+    } else {
+      p1.pillText = r.p1OK ? '通过' : '未通过'
+      p1.pillTone = r.p1OK ? 'ok' : 'err'
+      p1.body = r.p1Detail
+
+      p2.pillText = r.p2Overlap ? '存在重叠' : '无重叠'
+      p2.pillTone = r.p2Overlap ? 'err' : 'ok'
+      p2.body =
+        r.p2Detail ||
+        '已核对 peers.subnet 与种子子网，未发现相同子网出现在不同网段（不能都用 192.168.1.0/24）。'
+    }
+
+    p3.pillText = r.p3OK ? '可达' : '未接入（信息提示）'
+    p3.pillTone = r.p3OK ? 'ok' : 'idle'
+    p3.body =
+      r.p3Detail && r.p3OK
+        ? r.p3Detail
+        : `${r.p3Detail ? r.p3Detail + '。' : ''}不影响 P2P 直连可用性；只说明少了跨网段实时消息兜底、离线转发与内容托管的增强路径。`
+  }
+
+  return [p1, p2, p3]
+})
+
+interface SeedTableRow {
+  addr: string
+  label: string
+  tone: 'ok' | 'err' | 'idle'
+  netInfo: string
+  lastText: string
+  failText: string
+}
+
+function relativeProbeTime(ms: number): string {
+  const diff = Date.now() - ms
+  if (diff >= 0 && diff < 60_000) return `${Math.max(1, Math.floor(diff / 1000))} 秒前`
+  if (diff >= 60_000 && diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`
+  return formatTime(ms)
+}
+
+/** 合并「编辑中的种子地址 + 后台诊断快照 + 本轮自检快照 + 单颗测试结果」生成 B3 的明细表。 */
+const seedTableRows = computed<SeedTableRow[]>(() => {
+  const fresh = selfCheck.value?.seeds ?? []
+  const live = peers.diag?.seedDetails ?? []
+  const addrs: string[] = []
+  for (const r of seedRows.value) {
+    const a = r.addr.trim()
+    if (a && !addrs.includes(a)) addrs.push(a)
+  }
+  for (const d of [...fresh, ...live]) {
+    if (d.addr && !addrs.includes(d.addr)) addrs.push(d.addr)
+  }
+
+  return addrs.map((addr) => {
+    const d = fresh.find((s) => s.addr === addr) ?? live.find((s) => s.addr === addr)
+    const row = seedRows.value.find((r) => r.addr.trim() === addr)
+    const test = row?.result && row.result.addr === addr ? row.result : null
+
+    let label = '未探测'
+    let tone: SeedTableRow['tone'] = 'idle'
+    if (d) {
+      if (d.failCount > 0 || !d.available) {
+        label = '退避中'
+        tone = 'err'
+      } else if (d.lastSeen > 0) {
+        label = '可用'
+        tone = 'ok'
+      }
+    } else if (test) {
+      label = test.ok ? '可用' : '退避中'
+      tone = test.ok ? 'ok' : 'err'
+    }
+
+    const subnet = d?.subnet || test?.subnet || ''
+    const tcpPort = d?.tcpPort || test?.tcpPort || 0
+    const netInfo = subnet && tcpPort ? `${subnet} · TCP ${tcpPort}` : subnet || '待首轮探测'
+    const lastSeen = d?.lastSeen ?? 0
+    const failCount = d?.failCount ?? 0
+
+    return {
+      addr,
+      label,
+      tone,
+      netInfo,
+      lastText: lastSeen > 0 ? relativeProbeTime(lastSeen) : '尚未探测',
+      failText: lastSeen === 0 && failCount === 0 ? '—' : String(failCount)
+    }
+  })
+})
+
+const seedTableOkCount = computed(() => seedTableRows.value.filter((r) => r.tone === 'ok').length)
+
+const barHint = computed(() => {
+  if (cat.value === 'keys') return '快捷键改完立即生效，无需保存'
+  if (cat.value === 'diag' || cat.value === 'seed') {
+    return '种子与自检参数保存后立即生效，无需重启；「快捷键」页即改即存，不显示此保存按钮。'
+  }
+  return '修改后点击「保存」生效；标注「需重启」的网络项在重启应用后生效。'
+})
 
 /** textarea ↔ string[] 的双向桥（避免每处都写一遍 split/filter）。 */
 function lines(v: string): string[] {
@@ -720,14 +858,20 @@ onMounted(async () => {
              而把一个圆点解释清楚的成本远低于让用户改完端口白等。 -->
         <span v-if="c.restart" class="cat__dot" title="本页有需重启才生效的项" />
       </button>
+
+      <!-- B3 CategoryNav 底部小卡：服务端增强状态一眼可见，点击直达对应分类 -->
+      <button type="button" class="srv-mini" @click="cat = 'server'">
+        <span class="srv-mini__title">服务端增强（可选）</span>
+        <span class="srv-mini__sub">{{ serverStateText }} · 不影响局域网直连</span>
+      </button>
     </nav>
 
     <!-- 右：当前分类的配置项。独立滚动，底条始终可见。 -->
     <div class="pane scroll">
       <!-- 用 div 而不是 header：`<header>` 在没有 sectioning 祖先时会被映射成
-           role=banner，而一个弹层里再冒出一个 banner 地标会打乱屏幕阅读器的
-           页面结构（真正的 banner 是弹层顶栏）。 -->
-      <div class="pane-head">
+           role=banner，而一个页面里再冒出一个 banner 地标会打乱屏幕阅读器的
+           页面结构（真正的 banner 是页面顶栏）。 -->
+      <div v-if="cat !== 'diag'" class="pane-head">
         <h4>
           {{ current.label }}
           <span v-if="current.restart" class="req">需重启</span>
@@ -1250,33 +1394,56 @@ onMounted(async () => {
         </p>
       </section>
 
-      <section v-else>
-        <p class="note">
-          <b>P-1</b> 任意两网段的种子 IP 之间可 TCP 直连（三层路由可达，非 NAT 隔离）。
-          不满足则跨网段发现与消息全部失效。<br /><br />
-          <b>P-2</b> 各网段使用不重叠的地址段（不得都是 192.168.1.0/24）。
-          不满足会出现「node_id 不同、IP 相同」，跨网段寻址崩溃且现象隐蔽。
-        </p>
-        <button class="btn btn-soft" :disabled="checking" @click="runSelfCheck">
-          <Icon name="refresh" :size="14" />{{ checking ? '检查中…' : '运行自检' }}
-        </button>
-        <div v-if="selfCheck" class="check-result">
-          <p v-if="selfCheck.performed" :class="['line', selfCheck.p1OK ? 'ok' : 'bad']">
-            P-1：{{ selfCheck.p1Detail }}
-          </p>
-          <p v-if="selfCheck.performed" :class="['line', selfCheck.p2Overlap ? 'warn' : 'ok']">
-            P-2：{{ selfCheck.p2Detail }}
-          </p>
-          <p v-if="!selfCheck.performed" class="line faint">
-            {{ selfCheck.p1Detail }}
-          </p>
-          <!-- P-3 失败不是故障：没有服务端时 P2P 照常工作，只是少了跨网段兜底。 -->
-          <p :class="['line', selfCheck.p3OK ? 'ok' : 'faint']">
-            P-3：{{ selfCheck.p3Detail }}
-          </p>
-          <p v-if="selfCheck.performed && selfCheck.seeds.length" class="line faint mono">
-            种子 {{ selfCheck.seedCount }} 颗：{{ selfCheck.seeds.map(seedLine).join('、') }}
-          </p>
+      <!-- 部署自检：严格按 B3 Pane 结构 —— 自检页头（含右上运行钮）+ 三条件卡 + 种子明细表 -->
+      <section v-else class="diag-sec">
+        <div class="diag-ph">
+          <div class="diag-phl">
+            <h4 class="diag-title">部署自检 · 跨网段前置条件实探</h4>
+            <p class="diag-lead">自检会真实发起一轮种子探测与目录拉取（最坏约 3 秒），用于定位「跨网段发现不到人」。</p>
+          </div>
+          <button class="btn btn-primary diag-run-btn" type="button" :disabled="checking" @click="runSelfCheck">
+            <Icon name="refresh" :size="14" />{{ checking ? '检查中…' : '运行自检' }}
+          </button>
+        </div>
+
+        <div class="check-cards">
+          <div v-for="c in checkCards" :key="c.key" class="ck-card">
+            <div class="ck-top">
+              <span class="ck-code">{{ c.key }}</span>
+              <span class="ck-pill" :class="`ck-pill--${c.pillTone}`">{{ c.pillText }}</span>
+            </div>
+            <div class="ck-title">{{ c.title }}</div>
+            <p class="ck-desc">{{ c.body }}</p>
+          </div>
+        </div>
+
+        <div class="seed-card">
+          <div class="sc-head">
+            <span class="sc-title">种子明细</span>
+            <span class="sc-avail">可用 {{ seedTableOkCount }} / 共 {{ seedTableRows.length }} 颗</span>
+          </div>
+
+          <div class="sc-table-wrap">
+            <div class="sc-table">
+              <div class="sc-row sc-thead">
+                <span>种子地址(addr)</span>
+                <span>探测状态</span>
+                <span>学到的子网 / TCP 端口</span>
+                <span>最近探测时间</span>
+                <span>连续失败</span>
+              </div>
+              <div v-for="r in seedTableRows" :key="r.addr" class="sc-row">
+                <span class="mono sc-addr nowrap" :title="r.addr">{{ r.addr }}</span>
+                <span><i class="sc-tag" :class="`sc-tag--${r.tone}`">{{ r.label }}</i></span>
+                <span class="sc-muted nowrap" :title="r.netInfo">{{ r.netInfo }}</span>
+                <span class="sc-muted">{{ r.lastText }}</span>
+                <span class="sc-muted mono">{{ r.failText }}</span>
+              </div>
+              <div v-if="!seedTableRows.length" class="sc-empty">
+                还没有配置种子。单网段部署无需种子；跨网段请到左侧「跨网段种子」页添加。
+              </div>
+            </div>
+          </div>
         </div>
       </section>
     </div>
@@ -1284,7 +1451,7 @@ onMounted(async () => {
     <footer class="bar">
       <div class="bar-msg">
         <span v-if="notice">{{ notice }}</span>
-        <span v-else-if="cat === 'keys'" class="faint">快捷键改完立即生效，无需保存</span>
+        <span v-else class="bar-hint">{{ barHint }}</span>
       </div>
       <!-- 快捷键页不走「保存」：它即时生效、即时落盘（见 ShortcutEditor 的说明）。
            给一个「恢复默认」，是因为改键改乱了需要一条确定的退路。 -->
@@ -1296,7 +1463,7 @@ onMounted(async () => {
       >
         <Icon name="refresh" :size="14" />恢复默认
       </button>
-      <button v-else class="btn btn-primary" :disabled="saving || !settings" @click="save">
+      <button v-else class="btn btn-primary save-btn" :disabled="saving || !settings" @click="save">
         <Icon name="check" :size="14" />{{ saving ? '保存中…' : '保存' }}
       </button>
     </footer>
@@ -1304,39 +1471,41 @@ onMounted(async () => {
 </template>
 
 <style scoped>
-/* 左栏固定宽度 + 右栏吃掉剩余；两行分别给「内容（可滚）」和「底条（不动）」。
-   高度 100% 依赖 Modal 的 .body 是定高 flex 项（同共享中心、搜索弹层）。 */
+/* 左栏分类导航（B3 CategoryNav 白底通高 + 底部服务端小卡）+ 右侧纸底配置区与白色保存卡条 */
 .settings {
   display: grid;
-  grid-template-columns: 168px minmax(0, 1fr);
+  grid-template-columns: 208px minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr) auto;
+  flex: 1 1 auto;
   height: 100%;
   min-height: 0;
 }
 
 /* ---------------------------------------------------------------- 分类栏 */
-/* 与共享中心的左树同一套观感：内缩、右分割线、圆角行。
-   两处必须一致 —— 它们是同一个弹层里同一种「左侧导航」。 */
 .cats {
   grid-column: 1;
   grid-row: 1 / span 2;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 4px;
   min-height: 0;
-  padding: 0 10px 0 0;
+  overflow-y: auto;
+  padding: 16px 12px;
+  background: var(--bg-panel);
   border-right: 1px solid var(--divider);
 }
 
 .cat {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex: 0 0 auto;
+  gap: 9px;
   width: 100%;
-  padding: 7px 8px;
+  height: 40px;
+  padding: 0 12px;
   /* 透明边框占位：切到 .on 时行宽不跳 */
   border: 1px solid transparent;
-  border-radius: var(--r-md);
+  border-radius: 11px;
   text-align: left;
   color: var(--text-secondary);
   font-size: var(--fs-sm);
@@ -1350,9 +1519,9 @@ onMounted(async () => {
 }
 
 .cat.on {
-  border-color: var(--accent);
+  border-color: transparent;
   background: var(--accent-soft);
-  color: var(--text-primary);
+  color: var(--accent-strong);
   font-weight: 600;
 }
 
@@ -1387,7 +1556,8 @@ onMounted(async () => {
   grid-column: 2;
   grid-row: 1;
   min-height: 0;
-  padding: 2px 6px 10px 16px;
+  padding: 22px 24px 14px;
+  background: var(--bg-base);
 }
 
 .pane-head {
@@ -1761,24 +1931,296 @@ label.check>span {
 /* ---------------------------------------------------------------- 吸底条 */
 /* 独立成网格行而不是 sticky：内容区自己滚，底条永远在同一位置，
    既不用渐变遮罩，也不会在短页面上飘在内容中间。 */
+/* B3 SaveBar：纸底上的白色圆角横卡（14px 圆角），左提示右保存 */
 .bar {
   grid-column: 2;
   grid-row: 2;
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 10px 6px 0 16px;
-  border-top: 1px solid var(--divider);
+  margin: 0 24px 18px;
+  padding: 12px 16px;
+  background: var(--bg-panel);
+  border: 1px solid var(--divider);
+  border-radius: 14px;
 }
 
-/* 底条上只剩下失败信息了（成功反馈已改走轻提示），
-   因此它固定是警示色 —— 这一栏出现的每一句话都是「没成功」。 */
+/* 默认是提示文案（普通次级色）；只有保存/自检失败信息（notice）才用警示色 */
 .bar-msg {
   flex: 1 1 auto;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 2px;
   font-size: var(--fs-sm);
   color: var(--danger);
+}
+
+.bar-hint {
+  font-size: 11.5px;
+  line-height: 18px;
+  color: var(--text-secondary);
+}
+
+.save-btn {
+  flex: 0 0 auto;
+  min-width: 108px;
+  height: 38px;
+  border-radius: 11px;
+}
+
+/* 左分类栏底部「服务端增强（可选）」小卡（B3 ServerEnhMini） */
+.srv-mini {
+  flex: 0 0 auto;
+  margin-top: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--bg-sunken);
+  text-align: left;
+  transition: background var(--dur-1) var(--ease);
+}
+
+.srv-mini:hover {
+  background: color-mix(in oklch, var(--accent) 8%, var(--bg-sunken));
+}
+
+.srv-mini__title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.srv-mini__sub {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+/* ---------------------------------------------------------------- 部署自检（B3） */
+.diag-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.diag-ph {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 2px;
+}
+
+.diag-phl {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.diag-title {
+  font-size: 19px;
+  font-weight: 700;
+  line-height: 26px;
+}
+
+.diag-lead {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 16px;
+  color: var(--text-secondary);
+}
+
+.diag-run-btn {
+  flex: 0 0 auto;
+  height: 38px;
+  padding: 0 16px 0 14px;
+  border-radius: 11px;
+  gap: 6px;
+  font-size: 12.5px;
+}
+
+.check-cards {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.ck-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  min-height: 162px;
+  padding: 16px;
+  border: 1px solid var(--divider);
+  border-radius: 16px;
+  background: var(--bg-panel);
+}
+
+.ck-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ck-code {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 7px;
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+}
+
+.ck-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 8px;
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 15px;
+  white-space: nowrap;
+}
+
+.ck-pill--ok {
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+
+.ck-pill--err {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.ck-pill--idle {
+  background: var(--bg-sunken);
+  color: var(--text-muted);
+}
+
+.ck-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.ck-desc {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.65;
+  color: var(--text-secondary);
+}
+
+.seed-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px;
+  border: 1px solid var(--divider);
+  border-radius: 16px;
+  background: var(--bg-panel);
+}
+
+.sc-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.sc-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.sc-avail {
+  padding: 3px 10px;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.sc-table-wrap {
+  overflow-x: auto;
+}
+
+.sc-table {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 680px;
+}
+
+.sc-row {
+  display: grid;
+  grid-template-columns: minmax(150px, 1.5fr) minmax(86px, 0.9fr) minmax(180px, 1.7fr) minmax(96px, 1fr) 76px;
+  align-items: center;
+  gap: 10px;
+  min-height: 40px;
+  padding: 0 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.sc-thead {
+  min-height: 40px;
+  background: var(--bg-sunken);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.sc-addr {
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.sc-muted {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.sc-tag {
+  display: inline-block;
+  font-style: normal;
+  font-size: 10.5px;
+  line-height: 16px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  white-space: nowrap;
+}
+
+.sc-tag--ok {
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+
+.sc-tag--err {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.sc-tag--idle {
+  background: var(--bg-sunken);
+  color: var(--text-muted);
+}
+
+.sc-empty {
+  padding: 14px 10px;
+  font-size: 12px;
+  color: var(--text-muted);
 }
 </style>

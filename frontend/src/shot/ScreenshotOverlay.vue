@@ -134,8 +134,8 @@ const tool = computed<Tool>({
     if ((t === 'text' || t === 'number') && !selection.value) selectAll()
   }
 })
-/** 画笔颜色与粗细。 */
-const color = ref('#ff3b30')
+/** 画笔颜色与粗细（默认色对齐 B4 色板首色 #EF4444）。 */
+const color = ref('#EF4444')
 const strokeWidth = ref(3)
 
 /** 已完成的标注（撤销栈）。 */
@@ -205,11 +205,11 @@ const scrollSupported =
   typeof navigator !== 'undefined' && !/linux/i.test(navigator.userAgent || navigator.platform || '')
 /** 是否正处于滚动模式（覆盖层鼠标穿透，靠键盘结束）。 */
 const scrolling = ref(false)
-let scrollTimer = 0
-const SCROLL_TICK_MS = 200
 let scrollErrStreak = 0
 let hoverFetchAt = 0
 const HOVER_FETCH_MS = 90
+let lastWheelTickAt = 0
+const WHEEL_TICK_GAP_MS = 120
 
 function notify(msg: string): void {
   toast.value = msg
@@ -222,10 +222,24 @@ function notify(msg: string): void {
 /** 是否已经把键盘焦点抢到本窗口（多屏时需要）。 */
 let focused = false
 
-/** 可选的标注颜色。 */
-const COLORS = ['#ff3b30', '#ffcc00', '#34c759', '#0a84ff', '#ffffff', '#111111']
-/** 可选线宽（物理像素）。 */
-const WIDTHS = [2, 3, 5, 8]
+/** 可选的标注颜色（B4 四色板：红 / 橙黄 / 品牌绿 / 蓝）。 */
+const COLORS = ['#EF4444', '#F59E0A', '#16A34A', '#2563EB']
+
+/** B4 工具栏的 12 枚工具按钮（顺序与图标严格按原稿）。 */
+const TOOL_BUTTONS: Array<{ t: Tool; icon: string; title: string }> = [
+  { t: 'select', icon: 'cursor', title: '选择 / 调整选区 (V)' },
+  { t: 'rect', icon: 'square', title: '矩形 (R)' },
+  { t: 'ellipse', icon: 'ellipse', title: '椭圆 (E)' },
+  { t: 'arrow', icon: 'arrowUpRight', title: '箭头 (A)' },
+  { t: 'line', icon: 'line', title: '直线 (L)' },
+  { t: 'pen', icon: 'edit', title: '画笔 (P)' },
+  { t: 'highlight', icon: 'highlight', title: '荧光笔 (H)' },
+  { t: 'text', icon: 'text', title: '文字 (T)' },
+  { t: 'number', icon: 'number', title: '序号标记 (N)' },
+  { t: 'mosaic', icon: 'grid', title: '马赛克 (M)' },
+  { t: 'blur', icon: 'blur', title: '模糊 (B)' },
+  { t: 'picker', icon: 'eyedropper', title: '取色 (I)' }
+]
 
 // ---------------------------------------------------------------------------
 // 模板用的派生值
@@ -259,11 +273,18 @@ const selBoxStyle = computed(() => {
   }
 })
 
-/** 选区尺寸标签（给用户看截到多大，单位是物理像素 = 输出图的真实像素）。 */
+/** 选区尺寸标签（给用户看截到多大，单位是物理像素 = 输出图的真实像素；B4 带 px 后缀）。 */
 const selSizeText = computed(() => {
   const s = selection.value ?? hoverWindow.value
   if (!s) return ''
-  return `${Math.round(s.w)} × ${Math.round(s.h)}`
+  return `${Math.round(s.w)} × ${Math.round(s.h)} px`
+})
+
+/** 选区贴顶时，尺寸标签收进选区内部左上角，避免被屏幕边缘裁掉。 */
+const tagInside = computed(() => {
+  const s = selection.value ?? hoverWindow.value
+  if (!s) return false
+  return s.y / (scale.value || 1) < 44
 })
 
 /**
@@ -336,13 +357,15 @@ const barStyle = computed<Record<string, string | undefined>>(() => {
   const s = selection.value
   if (!s) return {}
   const k = scale.value
-  const BAR = 48
-  const GAP = 14
+  const BAR = 58
+  const GAP = 24
   const cx = (s.x + s.w / 2) / k
   const below = (s.y + s.h) / k + GAP
   const above = s.y / k - GAP - BAR
-  const top = below + BAR <= viewH.value - 8 ? below : Math.max(8, above)
-  const half = 300
+  // 翻到顶部时让开 20px 处的 KeyHintPill（高 34，底部到 54），工具栏从 64px 起放。
+  const top = below + BAR <= viewH.value - 8 ? below : Math.max(64, above)
+  // B4 工具条宽约 980px；用实际可用半宽夹紧，避免窄窗口下工具条跑出屏幕。
+  const half = Math.min(490, Math.max(120, (viewW.value - 16) / 2))
   const left = Math.min(Math.max(cx, half), Math.max(half, viewW.value - half))
   return { left: `${left}px`, top: `${top}px`, bottom: 'auto' }
 })
@@ -404,13 +427,13 @@ function paintBase(): void {
   const sel = selection.value
   if (!sel) {
     // 还没选区：整屏变暗。
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.45)'
+    ctx.fillStyle = 'rgba(10, 18, 33, 0.6)'
     ctx.fillRect(0, 0, physW.value, physH.value)
     return
   }
 
-  // 选区外变暗（四个矩形围出选区）。
-  ctx.fillStyle = 'rgba(0, 0, 0, 0.45)'
+  // 选区外变暗（B4 Dim 层 #0A1221 @ 60%，四个矩形围出选区）。
+  ctx.fillStyle = 'rgba(10, 18, 33, 0.6)'
   const { x, y, w, h } = sel
   ctx.fillRect(0, 0, physW.value, y)
   ctx.fillRect(0, y + h, physW.value, physH.value - (y + h))
@@ -656,22 +679,41 @@ function hexAt(p: Pt): string {
   return '#' + [d[0], d[1], d[2]].map((v) => v.toString(16).padStart(2, '0')).join('')
 }
 
-/** 把放大镜画出来：中心那一格就是取到的像素。 */
+/** 把放大镜画出来（B4 8×8 像素格，112×88）：中心那一格就是取到的像素。 */
 function drawMag(p: Pt): void {
   const c = magRef.value
   const src = clean.value
   if (!c || !src) return
   const ctx = c.getContext('2d')
   if (!ctx) return
-  const SRC = 11
-  const half = (SRC - 1) / 2
+  const SRC_W = 8
+  const SRC_H = 8
+  ctx.fillStyle = '#f3f6f4'
+  ctx.fillRect(0, 0, c.width, c.height)
   ctx.imageSmoothingEnabled = false
-  ctx.clearRect(0, 0, c.width, c.height)
-  ctx.drawImage(src, p.x - half, p.y - half, SRC, SRC, 0, 0, c.width, c.height)
-  const cell = c.width / SRC
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)'
+  ctx.drawImage(src, Math.floor(p.x) - 4, Math.floor(p.y) - 4, SRC_W, SRC_H, 0, 0, c.width, c.height)
+  const cw = c.width / SRC_W
+  const ch = c.height / SRC_H
+  // B4 PixelGrid 的像素白缝：让每一格边界像棋盘一样清晰可读。
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.75)'
   ctx.lineWidth = 1
-  ctx.strokeRect(half * cell, half * cell, cell, cell)
+  ctx.beginPath()
+  for (let i = 1; i < SRC_W; i++) {
+    ctx.moveTo(i * cw + 0.5, 0)
+    ctx.lineTo(i * cw + 0.5, c.height)
+  }
+  for (let j = 1; j < SRC_H; j++) {
+    ctx.moveTo(0, j * ch + 0.5)
+    ctx.lineTo(c.width, j * ch + 0.5)
+  }
+  ctx.stroke()
+  // 中心格（索引 4）外扩一圈深绿 + 白心框，纯色块上也能一眼找到当前像素。
+  ctx.strokeStyle = '#15803d'
+  ctx.lineWidth = 2
+  ctx.strokeRect(4 * cw - 1, 4 * ch - 1, cw + 2, ch + 2)
+  ctx.strokeStyle = '#ffffff'
+  ctx.lineWidth = 1.5
+  ctx.strokeRect(4 * cw + 1.5, 4 * ch + 1.5, cw - 3, ch - 3)
 }
 
 /** 隐藏放大镜（指针移出覆盖层时）。 */
@@ -683,15 +725,16 @@ function hideMag(): void {
 
 /** 指针一动就更新放大镜位置、坐标与色值。 */
 function updateMagnifier(e: PointerEvent, p: Pt): void {
-  const SIZE = 116
-  const GAP = 18
+  const MW = 128
+  const MH = 134
+  const GAP = 20
   let left = e.clientX + GAP
   let top = e.clientY + GAP
-  if (left + SIZE > viewW.value - 8) left = e.clientX - SIZE - GAP
-  if (top + SIZE + 22 > viewH.value - 8) top = e.clientY - SIZE - GAP - 22
-  mag.value = { x: left, y: top }
-  magCoord.value = `${Math.round(p.x)}, ${Math.round(p.y)}`
-  magHex.value = hexAt(p)
+  if (left + MW > viewW.value - 8) left = e.clientX - MW - GAP
+  if (top + MH > viewH.value - 8) top = e.clientY - MH - GAP
+  mag.value = { x: Math.max(8, left), y: Math.max(8, top) }
+  magCoord.value = `${Math.round(p.x)},${Math.round(p.y)}`
+  magHex.value = hexAt(p).toUpperCase()
   drawMag(p)
 }
 
@@ -1182,12 +1225,9 @@ async function cancel(): Promise<void> {
 }
 
 function stopScrollLoop(): void {
-  if (scrollTimer) {
-    window.clearInterval(scrollTimer)
-    scrollTimer = 0
-  }
   scrolling.value = false
   scrollErrStreak = 0
+  lastWheelTickAt = 0
 }
 
 /** 把 OverlayImage 应用到画布（初次加载与滚动结束后共用）。 */
@@ -1242,10 +1282,16 @@ async function startScroll(): Promise<void> {
   scrollErrStreak = 0
   hoverWindow.value = null
   notify('滚动模式：在选区滚轮 · Enter 完成 · Esc 取消')
-  if (scrollTimer) window.clearInterval(scrollTimer)
-  scrollTimer = window.setInterval(() => {
-    void tickScroll()
-  }, SCROLL_TICK_MS)
+}
+
+function onWheel(e: WheelEvent): void {
+  if (!scrolling.value) return
+  // 滚动模式下滚轮给下层窗口，同时我们只在滚轮发生时抓一帧。
+  e.preventDefault()
+  const now = Date.now()
+  if (now - lastWheelTickAt < WHEEL_TICK_GAP_MS) return
+  lastWheelTickAt = now
+  void tickScroll()
 }
 
 async function tickScroll(): Promise<void> {
@@ -1599,6 +1645,10 @@ function buildClean(img: HTMLImageElement): void {
 }
 
 onMounted(async () => {
+  // 覆盖层窗口是透明的：去掉全局 body 的纸底/渐变，只让抓屏画布负责像素
+  // （否则画布尚未铺满或滚动区域外会透出一块浅色底，同 PinWindow 的处理）。
+  document.documentElement.style.background = 'transparent'
+  document.body.style.background = 'transparent'
   window.addEventListener('keydown', onKey)
   window.addEventListener('resize', onResize)
   try {
@@ -1655,7 +1705,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="overlay" :class="{ 'is-scrolling': scrolling }" @pointerleave="hideMag">
+  <div class="overlay" :class="{ 'is-scrolling': scrolling }" @pointerleave="hideMag" @wheel="onWheel">
     <!-- 底图层：抓屏那一刻的画面 + 选区外的变暗 -->
     <canvas ref="bgRef" class="layer" :style="layerSizeStyle" />
 
@@ -1673,7 +1723,7 @@ onBeforeUnmount(() => {
 
     <!-- 选区边框与八个控制点（用 DOM 画：边框、尺寸标签、缩放手柄都是它更省事） -->
     <div v-if="selection || hoverWindow" class="sel" :style="selBoxStyle">
-      <div class="sel__tag">{{ selSizeText }}</div>
+      <div class="sel__tag" :class="{ 'sel__tag--inside': tagInside }">{{ selSizeText }}</div>
     </div>
     <template v-if="selection && tool === 'select'">
       <div
@@ -1707,212 +1757,105 @@ onBeforeUnmount(() => {
       @click.stop
     />
 
-    <!-- 放大镜 + 取色：指针旁显示 11×11 像素的放大图与色值 -->
+    <!-- 放大镜 + 取色（B4 白底卡片：8×8 像素格 + 大写色值与坐标） -->
     <div v-show="mag" class="mag" :style="magStyle">
-      <canvas ref="magRef" class="mag__canvas" width="116" height="116" />
+      <canvas ref="magRef" class="mag__canvas" width="112" height="88" />
       <div class="mag__meta">
-        <span class="mag__hex">
-          <i class="mag__dot" :style="{ background: magHex || 'transparent' }" />
-          {{ magHex }}
-        </span>
+        <span class="mag__hex">{{ magHex }}</span>
         <span class="mag__coord">{{ magCoord }}</span>
       </div>
     </div>
 
-    <!-- 工具栏 -->
-    <div v-if="!scrolling" class="bar" :style="barStyle">
-      <div class="bar__group">
-        <button
-          class="bar__btn"
-          :class="{ 'is-on': tool === 'select' }"
-          title="选择 / 调整选区 (V)"
-          @click="tool = 'select'"
-        >
-          <Icon name="cursor" :size="16" />
-        </button>
-        <button
-          class="bar__btn"
-          :class="{ 'is-on': tool === 'rect' }"
-          title="矩形 (R)"
-          @click="tool = 'rect'"
-        >
-          <Icon name="square" :size="16" />
-        </button>
-        <button
-          class="bar__btn"
-          :class="{ 'is-on': tool === 'ellipse' }"
-          title="椭圆 (E)"
-          @click="tool = 'ellipse'"
-        >
-          <Icon name="ellipse" :size="16" />
-        </button>
-        <button
-          class="bar__btn"
-          :class="{ 'is-on': tool === 'arrow' }"
-          title="箭头 (A)"
-          @click="tool = 'arrow'"
-        >
-          <Icon name="arrowUpRight" :size="16" />
-        </button>
-        <button
-          class="bar__btn"
-          :class="{ 'is-on': tool === 'line' }"
-          title="直线 (L)"
-          @click="tool = 'line'"
-        >
-          <Icon name="line" :size="16" />
-        </button>
-        <button
-          class="bar__btn"
-          :class="{ 'is-on': tool === 'pen' }"
-          title="画笔 (P)"
-          @click="tool = 'pen'"
-        >
-          <Icon name="edit" :size="16" />
-        </button>
-        <button
-          class="bar__btn"
-          :class="{ 'is-on': tool === 'highlight' }"
-          title="荧光笔 (H)"
-          @click="tool = 'highlight'"
-        >
-          <Icon name="highlight" :size="16" />
-        </button>
-        <button
-          class="bar__btn"
-          :class="{ 'is-on': tool === 'text' }"
-          title="文字 (T)"
-          @click="tool = 'text'"
-        >
-          <Icon name="text" :size="16" />
-        </button>
-        <button
-          class="bar__btn"
-          :class="{ 'is-on': tool === 'number' }"
-          title="序号标记 (N)"
-          @click="tool = 'number'"
-        >
-          <Icon name="number" :size="16" />
-        </button>
-        <button
-          class="bar__btn"
-          :class="{ 'is-on': tool === 'mosaic' }"
-          title="马赛克 (M)"
-          @click="tool = 'mosaic'"
-        >
-          <Icon name="grid" :size="16" />
-        </button>
-        <button
-          class="bar__btn"
-          :class="{ 'is-on': tool === 'blur' }"
-          title="模糊 (B)"
-          @click="tool = 'blur'"
-        >
-          <Icon name="blur" :size="16" />
-        </button>
-        <button
-          class="bar__btn"
-          :class="{ 'is-on': tool === 'picker' }"
-          title="取色 (I)"
-          @click="tool = 'picker'"
-        >
-          <Icon name="eyedropper" :size="16" />
-        </button>
-      </div>
+    <!-- B4 白色胶囊工具栏：工具 → 色板 → 撤销/重做/全屏 → 输出 → 取消/发聊天/复制完成 -->
+    <div v-if="!scrolling" class="bar" :style="barStyle" role="toolbar" aria-label="截图标注工具栏">
+      <button
+        v-for="b in TOOL_BUTTONS"
+        :key="b.t"
+        class="bar__btn"
+        :class="{ 'is-on': tool === b.t }"
+        :data-tool="b.t"
+        :title="b.title"
+        :aria-label="b.title"
+        @click="tool = b.t"
+      >
+        <Icon :name="b.icon" :size="15" />
+      </button>
 
       <div class="bar__sep" />
 
-      <div class="bar__group">
-        <button
-          v-for="c in COLORS"
-          :key="c"
-          class="bar__swatch"
-          :class="{ 'is-on': color === c }"
-          :style="{ background: c }"
-          :title="`颜色 ${c}`"
-          @click="color = c"
-        />
-      </div>
+      <button
+        v-for="c in COLORS"
+        :key="c"
+        class="bar__swatch"
+        :class="{ 'is-on': color.toUpperCase() === c }"
+        :title="`颜色 ${c}`"
+        :aria-label="`颜色 ${c}`"
+        @click="color = c"
+      >
+        <i class="bar__swatch-dot" :style="{ background: c }" />
+      </button>
 
       <div class="bar__sep" />
 
-      <div class="bar__group">
-        <button
-          v-for="w in WIDTHS"
-          :key="w"
-          class="bar__width"
-          :class="{ 'is-on': strokeWidth === w }"
-          :title="`线宽 ${w}px`"
-          @click="strokeWidth = w"
-        >
-          <i :style="{ width: `${w + 2}px`, height: `${w + 2}px` }" />
-        </button>
-      </div>
+      <button class="bar__btn bar__btn--sm" title="撤销 (Ctrl+Z)" aria-label="撤销" :disabled="!annotations.length" @click="undo">
+        <Icon name="rotateCcw" :size="15" />
+      </button>
+      <button class="bar__btn bar__btn--sm" title="重做 (Ctrl+Shift+Z)" aria-label="重做" :disabled="!redoStack.length" @click="redo">
+        <Icon name="redo" :size="15" />
+      </button>
+      <button class="bar__btn bar__btn--sm" title="整块屏幕 (Ctrl+A)" aria-label="全屏选区" @click="selectAll">
+        <Icon name="maximize" :size="15" />
+      </button>
 
       <div class="bar__sep" />
 
-      <div class="bar__group">
-        <button class="bar__btn" title="撤销 (Ctrl+Z)" :disabled="!annotations.length" @click="undo">
-          <Icon name="rotateCcw" :size="16" />
-        </button>
-        <button class="bar__btn" title="重做 (Ctrl+Shift+Z)" :disabled="!redoStack.length" @click="redo">
-          <Icon name="redo" :size="16" />
-        </button>
-        <button class="bar__btn" title="整块屏幕 (Ctrl+A)" @click="selectAll">
-          <Icon name="maximize" :size="16" />
-        </button>
-      </div>
+      <!-- 输出：滚动长截图 / 另存为 / 贴图（都不直接进聊天草稿，与「发聊天」并列） -->
+      <button
+        v-if="scrollSupported"
+        class="bar__btn bar__btn--sm"
+        title="滚动长截图"
+        aria-label="滚动长截图"
+        :disabled="!selection && !scrolling"
+        @click="startScroll"
+      >
+        <Icon name="scroll" :size="15" />
+      </button>
+      <button class="bar__btn bar__btn--sm" title="另存为 (Ctrl+S)" aria-label="另存为" :disabled="!selection || scrolling" @click="saveToFile">
+        <Icon name="download" :size="15" />
+      </button>
+      <button class="bar__btn bar__btn--sm" title="贴图 (F3)" aria-label="贴图" :disabled="!selection || scrolling" @click="pinToScreen">
+        <Icon name="pushpin" :size="15" />
+      </button>
 
       <div class="bar__sep" />
 
-      <!-- 输出：存成文件 / 钉在桌面上。两个都不进聊天，与「完成」并列。 -->
-      <div class="bar__group">
-        <button
-          v-if="scrollSupported"
-          class="bar__btn"
-          :class="{ 'is-on': scrolling }"
-          :title="scrolling ? '完成滚动 (Enter)' : '滚动长截图'"
-          :disabled="!selection && !scrolling"
-          @click="scrolling ? finishScroll() : startScroll()"
-        >
-          <Icon name="scroll" :size="16" />
-        </button>
-        <button class="bar__btn" title="另存为 (Ctrl+S)" :disabled="!selection || scrolling" @click="saveToFile">
-          <Icon name="download" :size="16" />
-        </button>
-        <button class="bar__btn" title="贴图 (F3)" :disabled="!selection || scrolling" @click="pinToScreen">
-          <Icon name="pushpin" :size="16" />
-        </button>
-      </div>
-
-      <div class="bar__sep" />
-
-      <div class="bar__group">
-        <button class="bar__btn" title="取消 (Esc)" @click="cancel">
-          <Icon name="x" :size="16" />
-        </button>
-        <button
-          class="bar__btn"
-          title="发到聊天 (Ctrl+Enter)"
-          :disabled="!selection"
-          @click="sendToChat"
-        >
-          <Icon name="send" :size="16" />
-        </button>
-        <button class="bar__btn bar__btn--primary" title="复制并完成 (Enter)" @click="finish">
-          <Icon name="check" :size="16" />
-        </button>
-      </div>
+      <button class="bar__btn bar__btn--cancel" title="取消 (Esc)" aria-label="取消" @click="cancel">
+        <Icon name="x" :size="16" />
+      </button>
+      <button
+        class="bar__pill bar__pill--chat"
+        title="发到聊天 (Ctrl+Enter)"
+        :disabled="!selection"
+        @click="sendToChat"
+      >
+        <Icon name="send" :size="14" />
+        <span>发聊天</span>
+      </button>
+      <button
+        class="bar__pill bar__pill--done"
+        title="复制并完成 (Enter)"
+        :disabled="!selection || scrolling"
+        @click="finish"
+      >
+        <Icon name="check" :size="15" />
+        <span>复制完成</span>
+      </button>
     </div>
 
-    <!-- 还没选区时的提示 -->
-    <div v-if="!selection && !fatal && !scrolling" class="hint">
-      按住左键拖动框选区域
-      <span class="hint__keys">Enter 复制 · Ctrl+Enter 发聊天 · F3 贴图 · Ctrl+S 保存 · Esc 退出</span>
-    </div>
-    <div v-if="scrolling && !fatal" class="hint">
-      滚动模式：在下方窗口滚轮拼长图
-      <span class="hint__keys">Enter 完成滚动 · Esc 取消滚动</span>
+    <!-- B4 顶部快捷键提示胶囊（KeyHintPill）：白底绿灰描边，顶部居中常驻 -->
+    <div v-if="!fatal" class="key-hint">
+      <template v-if="scrolling">滚动模式：在下方窗口滚轮拼长图 · Enter 完成滚动 · Esc 取消滚动</template>
+      <template v-else>Enter 复制并完成 · Ctrl+Enter 发聊天 · F3 贴图 · Ctrl+S 另存为 · Esc 退出</template>
     </div>
 
     <div v-if="toast" class="toast">{{ toast }}</div>
@@ -1945,38 +1888,55 @@ onBeforeUnmount(() => {
   z-index: 2;
 }
 
-/* 选区边框：只画一圈亮边，选区内部不遮挡（内部要保持清晰）。 */
+/* 选区边框（B4 SelectionBorder #21C45E）：只画一圈亮绿边，内部保持清晰不遮挡。 */
 .sel {
   position: absolute;
   z-index: 3;
-  border: 1px solid #0af;
+  border: 1.5px solid #21c45e;
   pointer-events: none;
 }
 
+/* B4 SelSizeTag：选区左上外侧 8px，28px 高品牌绿胶囊，等宽白字「760 × 460 px」。 */
 .sel__tag {
   position: absolute;
   left: 0;
-  top: -22px;
-  padding: 2px 6px;
-  border-radius: 4px;
-  background: #0af;
-  color: #04252c;
+  top: -36px;
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 8px;
+  background: #16a34a;
+  color: #ffffff;
   font-family: var(--font-mono);
   font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
   white-space: nowrap;
+  box-shadow: 0 2px 8px rgba(22, 163, 74, 0.25);
 }
 
-/* 八个控制点：3px 视觉尺寸太小抓不住，用 10px 的热区 + 中间的实心块。 */
+.sel__tag--inside {
+  top: 8px;
+  left: 8px;
+}
+
+/* B4 Handle：白心、品牌绿描边、圆角 3 的小方块；外圈透明热区保证好抓。 */
 .handle {
   position: absolute;
   z-index: 4;
   width: 10px;
   height: 10px;
   margin: -5px 0 0 -5px;
-  border: 1px solid #0af;
-  border-radius: 2px;
-  background: #fff;
+  border: 1.5px solid #16a34a;
+  border-radius: 3px;
+  background: #ffffff;
+  box-shadow: 0 0 0 3px rgba(255, 255, 255, 0);
   touch-action: none;
+}
+
+.handle:hover {
+  background: #dcfce8;
 }
 
 .handle--nw,
@@ -2009,10 +1969,10 @@ onBeforeUnmount(() => {
   box-sizing: border-box;
   margin: 0;
   padding: 4px 8px;
-  border: 1px solid #0af;
-  border-radius: 4px;
-  background: rgba(0, 0, 0, 0.85);
-  color: #fff;
+  border: 1px solid #16a34a;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.96);
+  color: #182622;
   font-family: var(--font-body);
   /* 与落到画布上的文字完全一致（600 / 20 DIP）：输入时看到的就是最终效果。
      全局样式里 textarea 是 width: 100% 且字重 400，这里必须都盖掉。 */
@@ -2028,184 +1988,231 @@ onBeforeUnmount(() => {
   cursor: text;
 }
 
-/* 焦点环跟着覆盖层的强调色（#0af），不要用全局那条绿色 ring。 */
 .text-input:focus {
-  box-shadow: 0 0 0 3px rgba(0, 170, 255, 0.25);
+  box-shadow: 0 0 0 3px rgba(22, 163, 74, 0.22);
 }
 
-/* 放大镜：贴在指针右下方，压在所有层之上；不接收鼠标事件。 */
+/* B4 放大镜卡片（MagnifierLoupe）：128 宽白卡、#DBE5E0 描边、14 圆角，8×8 像素格 + 色值/坐标。 */
 .mag {
   position: absolute;
   z-index: 8;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 128px;
+  padding: 8px;
+  box-sizing: border-box;
   pointer-events: none;
-  border-radius: 6px;
-  overflow: hidden;
-  background: rgba(18, 18, 22, 0.92);
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.5);
+  border: 1px solid #dbe5e0;
+  border-radius: 14px;
+  background: #ffffff;
+  box-shadow: 0 5px 14px rgba(23, 53, 36, 0.12);
 }
 
 .mag__canvas {
   display: block;
-  width: 116px;
-  height: 116px;
+  width: 112px;
+  height: 88px;
+  border-radius: 4px;
+  background: #f3f6f4;
 }
 
 .mag__meta {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 3px 6px;
+  gap: 4px;
+  padding: 0 1px;
   font-family: var(--font-mono);
-  font-size: 10px;
-  color: rgba(255, 255, 255, 0.85);
+  line-height: 15px;
 }
 
 .mag__hex {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.mag__dot {
-  display: inline-block;
-  width: 9px;
-  height: 9px;
-  border: 1px solid rgba(255, 255, 255, 0.5);
-  border-radius: 2px;
+  font-size: 10px;
+  font-weight: 700;
+  color: #15803d;
 }
 
 .mag__coord {
-  opacity: 0.65;
+  font-size: 9px;
+  color: #8a9b94;
 }
 
-/* 工具栏：没有选区时贴在底部居中，有选区时贴着选区（见 barStyle）。 */
+/* B4 AnnotationToolbar：1000×58 白胶囊（圆角 18、#DBE5E0 描边、10px padding、4px gap、柔和绿影）。
+   没有选区时贴底部居中，有选区时贴着选区（见 barStyle）。 */
 .bar {
   position: absolute;
   z-index: 6;
   left: 50%;
-  bottom: 28px;
+  bottom: 24px;
   transform: translateX(-50%);
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 6px 10px;
-  border-radius: 10px;
-  background: rgba(24, 24, 28, 0.94);
-  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+  gap: 4px;
+  max-width: calc(100vw - 16px);
+  padding: 10px;
+  border: 1px solid #dbe5e0;
+  border-radius: 18px;
+  background: #ffffff;
+  box-shadow:
+    0 5px 14px rgba(23, 53, 36, 0.08),
+    0 1px 3px rgba(23, 53, 36, 0.05);
   white-space: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
 }
 
-.bar__group {
-  display: flex;
-  align-items: center;
-  gap: 4px;
+.bar::-webkit-scrollbar {
+  display: none;
 }
 
 .bar__sep {
+  flex: 0 0 auto;
   width: 1px;
-  height: 20px;
-  background: rgba(255, 255, 255, 0.16);
+  height: 24px;
+  background: #dbe5e0;
 }
 
 .bar__btn {
+  flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 28px;
+  width: 30px;
+  height: 34px;
   border: none;
-  border-radius: 6px;
+  border-radius: 9px;
   background: transparent;
-  color: rgba(255, 255, 255, 0.86);
+  color: #3d5247;
   cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.bar__btn--sm {
+  width: 28px;
+}
+
+.bar__btn--cancel {
+  width: 32px;
+  height: 36px;
+  border-radius: 9px;
 }
 
 .bar__btn:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.12);
+  background: #f0f6f2;
+  color: #15803d;
+}
+
+.bar__btn--cancel:hover {
+  background: #fee2e2;
+  color: #dc2626;
 }
 
 .bar__btn:disabled {
-  opacity: 0.32;
+  opacity: 0.35;
   cursor: default;
 }
 
 .bar__btn.is-on {
-  background: #0af;
-  color: #04252c;
+  background: #dbfce8;
+  color: #15803d;
 }
 
-.bar__btn--primary {
-  background: #0af;
-  color: #04252c;
-}
-
-.bar__btn--primary:hover {
-  background: #3ff;
-}
-
+/* B4 Swatch：24×34 热区里放 15px 圆点，选中态用深色外环（对应原稿首色 Dot 的深色描边）。 */
 .bar__swatch {
-  width: 18px;
-  height: 18px;
-  border: 2px solid transparent;
-  border-radius: 50%;
-  cursor: pointer;
-  padding: 0;
-}
-
-.bar__swatch.is-on {
-  border-color: #fff;
-}
-
-/* 线宽：按钮里放一个实心圆点，点的大小就是线宽（不用读数字）。 */
-.bar__width {
+  flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 34px;
+  padding: 0;
   border: none;
-  border-radius: 5px;
   background: transparent;
+  border-radius: 8px;
   cursor: pointer;
 }
 
-.bar__width:hover {
-  background: rgba(255, 255, 255, 0.12);
+.bar__swatch:hover {
+  background: #f0f6f2;
 }
 
-.bar__width.is-on {
-  background: rgba(0, 170, 255, 0.22);
-}
-
-.bar__width i {
+.bar__swatch-dot {
   display: block;
+  width: 15px;
+  height: 15px;
   border-radius: 50%;
-  background: rgba(255, 255, 255, 0.9);
 }
 
-.hint {
-  position: absolute;
-  z-index: 4;
-  left: 50%;
-  top: 50%;
-  transform: translate(-50%, -50%);
-  display: flex;
-  flex-direction: column;
+.bar__swatch.is-on .bar__swatch-dot {
+  box-shadow: 0 0 0 2px #ffffff, 0 0 0 3.5px #172621;
+}
+
+/* B4 右侧两枚文字胶囊：ToChatBtn（浅绿底绿字）与 CopyDoneBtn（品牌绿底白字）。 */
+.bar__pill {
+  flex: 0 0 auto;
+  display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 10px 18px;
-  border-radius: 8px;
-  background: rgba(0, 0, 0, 0.6);
-  color: #fff;
-  font-size: 14px;
-  pointer-events: none;
+  justify-content: center;
+  gap: 5px;
+  height: 36px;
+  border: none;
+  border-radius: 10px;
+  font-size: 11px;
+  font-family: var(--font-body);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.12s ease;
 }
 
-.hint__keys {
-  font-family: var(--font-mono);
+.bar__pill:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.bar__pill--chat {
+  padding: 0 12px;
+  background: #edf5f0;
+  color: #15803d;
+  font-weight: 600;
+}
+
+.bar__pill--chat:hover:not(:disabled) {
+  background: #dcf5e6;
+}
+
+.bar__pill--done {
+  padding: 0 14px;
+  background: #16a34a;
+  color: #ffffff;
+  font-weight: 700;
+  box-shadow: 0 2px 6px rgba(22, 163, 74, 0.22);
+}
+
+.bar__pill--done:hover:not(:disabled) {
+  background: #15803d;
+}
+
+/* B4 KeyHintPill：顶部居中 34px 白胶囊（r=12、#DBE5E0 描边、11px #182622 文字），
+   有选区时依然保留在顶部，不再压在屏幕正中央。 */
+.key-hint {
+  position: absolute;
+  z-index: 5;
+  top: 20px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  height: 34px;
+  padding: 0 18px;
+  border: 1px solid #dbe5e0;
+  border-radius: 12px;
+  background: #ffffff;
+  color: #182622;
   font-size: 11px;
-  opacity: 0.7;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: 0 5px 14px rgba(23, 53, 36, 0.08);
 }
 
 /* 轻提示：贴在工具栏上方一点，不遮选区。 */

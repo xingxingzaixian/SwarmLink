@@ -21,6 +21,7 @@ import { useChatStore } from '../stores/chat'
 import { useGroupStore } from '../stores/group'
 import { useHotkeysStore } from '../stores/hotkeys'
 import { reachable, usePeersStore } from '../stores/peers'
+import { useTransferStore } from '../stores/transfer'
 import { useUiStore } from '../stores/ui'
 import { listTime } from '../utils/format'
 import { previewText } from '../utils/message'
@@ -30,6 +31,7 @@ defineProps<{ mock?: boolean }>()
 const peers = usePeersStore()
 const chat = useChatStore()
 const groups = useGroupStore()
+const transfers = useTransferStore()
 const ui = useUiStore()
 const hotkeys = useHotkeysStore()
 
@@ -152,7 +154,7 @@ function peerSub(p: Peer): string {
 function groupSub(g: Group): string {
   const m = chat.previewOf(g.groupId)
   if (m) return previewText(m)
-  return `${groups.activeCount(g)}/${groups.MAX_MEMBERS} 人在线`
+  return `${groups.onlineCount(g)}/${groups.memberCount(g)} 人在线`
 }
 
 function when(convId: string, fallback: number): string {
@@ -165,6 +167,30 @@ function openPeer(p: Peer): void {
 
 function openGroup(g: Group): void {
   void chat.openPeer(g.groupId, g.name)
+}
+
+/** 窄轨「聊天」：关掉共享等一级页面，切回会话列表（B8/B9 一级页靠窄轨往返）。 */
+function goChat(): void {
+  ui.closePanel()
+  tab.value = 'contacts'
+}
+
+/** 窄轨「共享」：进入共享文件一级页；已在共享页时再点一次返回聊天。 */
+function toggleSharePage(): void {
+  if (ui.panel === 'share') ui.closePanel()
+  else ui.openPanel('share')
+}
+
+/** 窄轨「传输」：进入传输一级页（保留窄轨，只替换右侧）；已在传输页时再点返回聊天。 */
+function toggleTransferPage(): void {
+  if (ui.panel === 'transfers') ui.closePanel()
+  else ui.openPanel('transfers')
+}
+
+/** 窄轨「设置」：进入设置一级内嵌页（含调试面板 / 文件传输页签）；已在设置或调试页时再点返回聊天。 */
+function toggleSettingsPage(): void {
+  if (ui.panel === 'settings' || ui.panel === 'debug') ui.closePanel()
+  else ui.openPanel('settings')
 }
 
 // ---------------------------------------------------------------- 建群
@@ -188,6 +214,7 @@ async function submitCreate(): Promise<void> {
   try {
     const g = await groups.create(name, memberIds.value)
     showCreate.value = false
+    tab.value = 'groups'
     await chat.loadConversations()
     void chat.openPeer(g.groupId, g.name)
   } catch (e: any) {
@@ -253,7 +280,7 @@ function pick(kind: 'settings' | 'debug' | 'transfers' | 'share' | 'search'): vo
 /** 点击别处收起菜单。用 capture 是为了在行点击之前就拿到事件。 */
 function onDocClick(e: MouseEvent): void {
   const el = e.target as HTMLElement | null
-  if (!el?.closest('.self-bar, .self-menu')) menuOpen.value = false
+  if (!el?.closest('.self-bar, .self-menu, .self-avatar-btn')) menuOpen.value = false
 }
 
 watch(menuOpen, (open) => {
@@ -264,6 +291,21 @@ watch(menuOpen, (open) => {
 onBeforeUnmount(() => document.removeEventListener('click', onDocClick, true))
 
 const self = computed(() => peers.self)
+
+/** 窄轨主题按钮：文案直接显示「下一次点击会切到哪」，与顶栏原三态循环同规则。 */
+const themeLabel = computed(() =>
+  ui.theme === 'dark' ? '浅色' : ui.theme === 'light' ? '跟随' : '深色'
+)
+const themeIcon = computed(() =>
+  ui.theme === 'dark' ? 'sun' : ui.theme === 'light' ? 'moon' : 'monitor'
+)
+const themeTitle = computed(() =>
+  ui.theme === 'dark'
+    ? '切换到浅色主题'
+    : ui.theme === 'light'
+      ? '切换到跟随系统主题'
+      : '切换到深色主题'
+)
 
 /**
  * 状态条上的节点数：用 reachable（正在广播或已连接）而不是在线数。
@@ -328,39 +370,98 @@ const lightTip = computed(() => {
 
 <template>
   <aside class="rail">
-    <!-- 品牌区：Logo 的脉冲环是「本机是一个活跃节点」的唯一视觉暗示。
-         整个界面只有这一处脉冲环（信号卡的律动是另一码事）。 -->
-    <div class="brand">
-      <div class="brand__logo">S</div>
-      <div>
-        <div class="brand__name">蜂群</div>
-        <div class="brand__sub micro">P2P Mesh Net</div>
-      </div>
-    </div>
+    <!-- 左 1：64px 窄轨。所有入口都映射到现有状态或已有弹层 / 菜单，不新增未实现功能。 -->
+    <nav class="nav-rail" aria-label="快捷导航">
+      <div class="rail-logo" title="蜂群 SwarmLink · P2P Mesh Net">蜂</div>
 
-    <!-- 网络状态条：第一眼说明「这是个网络工具」，并回答两个独立问题 ——
-         我这一段通不通、跨网段通不通。颜色与数字随真实状态走，
-         一个可用通路都没有时还说 LIVE 就是撒谎。 -->
-    <div class="netstat" :title="lightTip">
-      <span class="netstat__left">
-        <span
-          class="dot dot--static"
-          :class="light === 'live' ? 'online' : light === 'partial' ? 'warn' : 'offline'"
+      <button
+        class="rail-item"
+        :class="{ on: tab === 'contacts' && !ui.panel }"
+        title="聊天 / 联系人"
+        aria-label="聊天与联系人"
+        @click="goChat"
+      >
+        <Icon name="chat" :size="19" />
+        <span class="rail-label">聊天</span>
+      </button>
+
+      <button
+        class="rail-item"
+        :class="{ on: ui.panel === 'share' }"
+        title="共享文件（一级页面）"
+        aria-label="共享文件"
+        @click="toggleSharePage"
+      >
+        <Icon name="share" :size="19" />
+        <span class="rail-label">共享</span>
+      </button>
+
+      <button
+        class="rail-item"
+        :class="{ on: ui.panel === 'transfers' }"
+        title="文件传输（一级页面）"
+        aria-label="文件传输"
+        @click="toggleTransferPage"
+      >
+        <Icon name="swapH" :size="19" />
+        <span class="rail-label">传输</span>
+        <span v-if="transfers.activeJobs.length" class="rail-dot" />
+      </button>
+
+      <button
+        class="rail-item"
+        :class="{ on: ui.panel === 'search' }"
+        title="搜索聊天记录（Ctrl+K）"
+        aria-label="搜索聊天记录"
+        @click="ui.openSearch('')"
+      >
+        <Icon name="search" :size="19" />
+        <span class="rail-label">搜索</span>
+      </button>
+
+      <div class="rail-spacer" />
+
+      <button class="rail-item" :title="themeTitle" :aria-label="themeTitle" @click="ui.toggleTheme()">
+        <Icon :name="themeIcon" :size="19" />
+        <span class="rail-label">{{ themeLabel }}</span>
+      </button>
+
+      <button
+        class="rail-item"
+        :class="{ on: ui.panel === 'settings' || ui.panel === 'debug' }"
+        title="设置（一级页面）"
+        @click="toggleSettingsPage"
+      >
+        <Icon name="sliders" :size="19" />
+        <span class="rail-label">设置</span>
+      </button>
+
+      <button
+        class="self-avatar-btn"
+        :class="{ on: menuOpen }"
+        :title="self?.displayName ? `${self.displayName}（本机菜单）` : '打开功能菜单'"
+        aria-label="本机菜单"
+        @click.stop="toggleMenu"
+      >
+        <Avatar
+          :seed="self?.nodeId ?? 'self'"
+          :name="self?.displayName ?? ''"
+          :size="36"
+          :online="true"
         />
-        {{ lightText }}
-      </span>
-      <span class="netstat__right">
-        <span>同网段 {{ sameSubnet }}</span>
-        <template v-if="seedCount > 0">
-          <span class="netstat__sep">·</span>
-          <span :class="{ 'netstat__bad': seedAvailable === 0 }">
-            种子 {{ seedAvailable }}/{{ seedCount }}
-          </span>
-        </template>
-      </span>
-    </div>
+      </button>
+    </nav>
 
-    <header class="rail-head">
+    <!-- 左 2：会话列（宽 --list-w，随窗口断点自动收窄） -->
+    <div class="session-col">
+      <div class="session-head">
+        <span class="session-title">消息</span>
+        <button class="plus-btn" title="新建群聊" aria-label="新建群聊" @click="showCreate = true">
+          <Icon name="plus" :size="17" />
+        </button>
+      </div>
+
+      <header class="rail-head">
       <div class="find">
         <label class="search">
           <Icon name="search" :size="14" />
@@ -407,7 +508,6 @@ const lightTip = computed(() => {
           :aria-selected="tab === 'contacts'"
           @click="tab = 'contacts'"
         >
-          <Icon name="user" :size="15" />
           <span>联系人</span>
           <span v-if="contactsCount" class="tab-count">{{ contactsCount }}</span>
         </button>
@@ -418,12 +518,31 @@ const lightTip = computed(() => {
           :aria-selected="tab === 'groups'"
           @click="tab = 'groups'"
         >
-          <Icon name="users" :size="15" />
           <span>群组</span>
           <span v-if="groups.groups.length" class="tab-count">{{ groups.groups.length }}</span>
         </button>
       </div>
     </header>
+
+    <!-- 网络状态条：保留源码已有的 LIVE / 同网段 / 种子诊断，只收窄内边距放进会话列 -->
+    <div class="netstat" :title="lightTip">
+      <span class="netstat__left">
+        <span
+          class="dot dot--static"
+          :class="light === 'live' ? 'online' : light === 'partial' ? 'warn' : 'offline'"
+        />
+        {{ lightText }}
+      </span>
+      <span class="netstat__right">
+        <span>同网段 {{ sameSubnet }}</span>
+        <template v-if="seedCount > 0">
+          <span class="netstat__sep">·</span>
+          <span :class="{ 'netstat__bad': seedAvailable === 0 }">
+            种子 {{ seedAvailable }}/{{ seedCount }}
+          </span>
+        </template>
+      </span>
+    </div>
 
     <div v-if="mock" class="banner">
       未连接后端：当前是降级预览数据，发送文件只会演示进度。
@@ -457,7 +576,7 @@ const lightTip = computed(() => {
           :class="{ active: isActive(g.groupId) }"
           @click="openGroup(g)"
         >
-          <Avatar :seed="g.groupId" :name="g.name" :size="38" shape="square" :online="null" />
+          <Avatar :seed="g.groupId" :name="g.name" :size="40" shape="square" :online="null" />
           <div class="list-row-main">
             <div class="list-row-title nowrap">{{ g.name }}</div>
             <div class="list-row-sub">{{ groupSub(g) }}</div>
@@ -489,12 +608,12 @@ const lightTip = computed(() => {
           >
             <!-- 在线点用 reachable：正在广播、还没握手的节点也算「在」，
                  差别由下面的「未连接」标签表达，而不是把点画成灰色 -->
-            <Avatar :seed="p.nodeId" :name="p.displayName" :size="38" :online="reachable(p)" />
+            <Avatar :seed="p.nodeId" :name="p.displayName" :size="40" :online="reachable(p)" />
             <div class="list-row-main">
               <div class="list-row-title nowrap">
                 <span class="nowrap">{{ p.displayName }}</span>
                 <!-- 只给「在线但未连接」加标识：它意味着首条消息要多等一个 RTT -->
-                <span v-if="!p.connected" class="tag">未连接</span>
+                <span v-if="!p.connected" class="tag tag-unconn">未连接</span>
               </div>
               <div class="list-row-sub">{{ peerSub(p) }}</div>
             </div>
@@ -527,7 +646,7 @@ const lightTip = computed(() => {
             :class="{ active: isActive(peerConvId(p)) }"
             @click="openPeer(p)"
           >
-            <Avatar :seed="p.nodeId" :name="p.displayName" :size="38" :online="false" />
+            <Avatar :seed="p.nodeId" :name="p.displayName" :size="40" :online="false" />
             <div class="list-row-main">
               <div class="list-row-title nowrap">{{ p.displayName }}</div>
               <div class="list-row-sub">{{ peerSub(p) }}</div>
@@ -564,48 +683,49 @@ const lightTip = computed(() => {
       </template>
     </div>
 
-    <!-- 本人 + 菜单入口 -->
-    <footer class="self-bar">
-      <Avatar
-        :seed="self?.nodeId ?? 'self'"
-        :name="self?.displayName ?? ''"
-        :size="34"
-        :online="true"
-      />
-      <div class="self-main">
-        <div class="self-name nowrap">{{ self?.displayName || '正在读取本机身份…' }}</div>
-        <div class="mono faint nowrap">
-          {{ self?.subnet || '—' }}
-          <template v-if="self?.tcpPort"> · TCP {{ self.tcpPort }}</template>
+      <!-- 本人卡片（B1 SelfCard）：整卡与右侧菜单钮都打开原有功能菜单 -->
+      <footer class="self-bar" @click="toggleMenu">
+        <Avatar
+          :seed="self?.nodeId ?? 'self'"
+          :name="self?.displayName ?? ''"
+          :size="34"
+          :online="true"
+        />
+        <div class="self-main">
+          <div class="self-name nowrap">{{ self?.displayName || '正在读取本机身份…' }}</div>
+          <div class="self-sub faint nowrap">
+            {{ self?.subnet || '—' }}
+            <template v-if="self?.tcpPort"> · TCP {{ self.tcpPort }}</template>
+          </div>
         </div>
-      </div>
-      <button
-        class="icon-btn"
-        :class="{ on: menuOpen }"
-        title="搜索 / 设置 / 共享 / 调试 / 传输"
-        aria-label="打开功能菜单"
-        @click="toggleMenu"
-      >
-        <Icon name="menu" :size="17" />
-      </button>
-    </footer>
+        <button
+          class="icon-btn"
+          :class="{ on: menuOpen }"
+          title="搜索 / 设置 / 共享 / 调试 / 传输"
+          aria-label="打开功能菜单"
+          @click.stop="toggleMenu"
+        >
+          <Icon name="chevronRight" :size="17" />
+        </button>
+      </footer>
 
-    <div v-if="menuOpen" class="self-menu">
-      <button class="menu-item" @click="pick('search')">
-        <Icon name="clock" :size="15" />搜索聊天记录
-      </button>
-      <button class="menu-item" @click="pick('settings')">
-        <Icon name="sliders" :size="15" />设置
-      </button>
-      <button class="menu-item" @click="pick('share')">
-        <Icon name="share" :size="15" />共享中心
-      </button>
-      <button class="menu-item" @click="pick('debug')">
-        <Icon name="activity" :size="15" />调试面板
-      </button>
-      <button class="menu-item" @click="pick('transfers')">
-        <Icon name="folder" :size="15" />文件传输
-      </button>
+      <div v-if="menuOpen" class="self-menu">
+        <button class="menu-item" @click="pick('search')">
+          <Icon name="clock" :size="15" />搜索聊天记录
+        </button>
+        <button class="menu-item" @click="pick('settings')">
+          <Icon name="sliders" :size="15" />设置
+        </button>
+        <button class="menu-item" @click="pick('share')">
+          <Icon name="share" :size="15" />共享中心
+        </button>
+        <button class="menu-item" @click="pick('debug')">
+          <Icon name="activity" :size="15" />调试面板
+        </button>
+        <button class="menu-item" @click="pick('transfers')">
+          <Icon name="folder" :size="15" />文件传输
+        </button>
+      </div>
     </div>
 
     <!-- 建群 -->
@@ -650,7 +770,7 @@ const lightTip = computed(() => {
       @close="removing = null"
     >
       <div class="form">
-        <div>将把「{{ removing.displayName }}」从本机列表中移除。</div>
+        <div class="confirm-lead">将把「{{ removing.displayName }}」从本机列表中移除。</div>
         <div class="faint small">
           对方不会收到任何通知，别人的列表也不变，历史消息也不会被删除。
           这也不是拉黑：不会拒绝对方的握手与连接，只是让它不再出现在你的列表里。
@@ -670,24 +790,191 @@ const lightTip = computed(() => {
 </template>
 
 <style scoped>
+/* 外层仍是 App 三栏栅格的第 1 列，内部切成「64 窄轨 + 自适应会话列」。
+   方案 B：窄轨与会话列同为纯白面板（一体白），中间无硬分隔线，仅会话列对外有 1px 浅绿边。 */
 .rail {
   position: relative;
+  display: grid;
+  grid-template-columns: var(--nav-w) minmax(0, 1fr);
+  min-height: 0;
+  min-width: 0;
+  height: 100%;
+  background: var(--bg-panel);
+}
+
+/* ---------------------------------------------------------------- 64 窄轨 */
+
+.nav-rail {
   display: flex;
   flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 16px 8px 16px;
   min-height: 0;
+  background: var(--bg-panel);
+}
+
+.rail-logo {
+  width: 40px;
+  height: 40px;
+  margin-bottom: 6px;
+  border-radius: 12px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-family: var(--font-display);
+  font-size: 18px;
+  font-weight: 700;
+  display: grid;
+  place-items: center;
+  user-select: none;
+  flex: 0 0 auto;
+}
+
+/* B8/B9 Nav 项：48×50，图标在上（19px）、文字在下（10px），选中态浅绿圆角块 */
+.rail-item {
+  position: relative;
+  width: 48px;
+  height: 50px;
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  border-radius: 14px;
+  color: var(--text-secondary);
+  transition: background var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
+}
+
+.rail-item:hover {
+  background: var(--bg-sunken);
+  color: var(--accent-strong);
+}
+
+.rail-item.on {
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+
+.rail-label {
+  font-size: 10px;
+  line-height: 13px;
+  font-weight: 500;
+}
+
+.rail-item.on .rail-label {
+  font-weight: 600;
+}
+
+.rail-dot {
+  position: absolute;
+  top: 4px;
+  right: 9px;
+  width: 7px;
+  height: 7px;
+  border: 1.5px solid var(--bg-panel);
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.rail-spacer {
+  flex: 1 1 auto;
+}
+
+.self-avatar-btn {
+  padding: 0;
+  margin-top: 6px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  outline: 2px solid transparent;
+  outline-offset: 2px;
+}
+
+.self-avatar-btn:hover,
+.self-avatar-btn.on {
+  outline-color: var(--accent);
+}
+
+/* ---------------------------------------------------------------- 会话列 */
+
+.session-col {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
   background: var(--bg-panel);
   border-right: 1px solid var(--divider);
 }
 
-/* ---------------------------------------------------------------- 顶部 */
+.session-head {
+  flex: 0 0 auto;
+  height: var(--head-h);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 18px 0 20px;
+}
+
+.session-title {
+  font-family: var(--font-display);
+  font-size: 19px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+}
+
+.plus-btn {
+  width: 30px;
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--divider-strong);
+  border-radius: 9px;
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  transition: border-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
+}
+
+.plus-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent-strong);
+  background: var(--accent-soft);
+}
 
 .rail-head {
   flex: 0 0 auto;
-  padding: 4px 16px 8px;
+  padding: 8px 14px 4px;
 }
 
-/* 筛选框 + 聊天记录搜索入口并排。入口按钮与筛选框同为 34px 高，
-   让两者像一条完整的控件而不是「一个框旁边飘着一个小按钮」。 */
+.netstat {
+  flex: 0 0 auto;
+  margin: 2px 16px 0;
+  padding: 4px 0;
+  background: transparent;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.netstat .netstat__left {
+  font-weight: 500;
+}
+
+.netstat__right {
+  color: var(--text-muted);
+}
+
+.rail .banner {
+  margin: 6px 14px 2px;
+  padding: 7px 10px;
+  border: 1px solid color-mix(in oklch, var(--warn) 18%, transparent);
+  border-radius: var(--r-sm);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+/* 筛选框 + 聊天记录搜索入口 */
 .find {
   display: flex;
   align-items: center;
@@ -700,16 +987,16 @@ const lightTip = computed(() => {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 0 10px;
-  border-radius: var(--r-sm);
-  background: var(--bg-elevated);
-  border: 1px solid var(--divider);
+  padding: 0 12px;
+  border-radius: 10px;
+  background: var(--bg-sunken);
+  border: 1px solid transparent;
   color: var(--text-muted);
-  transition: border-color var(--dur-2) var(--ease), box-shadow var(--dur-2) var(--ease),
-    color var(--dur-2) var(--ease);
+  transition: border-color var(--dur-2) var(--ease), box-shadow var(--dur-2) var(--ease);
 }
 
 .search:focus-within {
+  background: var(--bg-panel);
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-soft);
   color: var(--text-secondary);
@@ -717,7 +1004,7 @@ const lightTip = computed(() => {
 
 .search input {
   flex: 1 1 auto;
-  height: 34px;
+  height: 36px;
   padding: 0;
   border: 0;
   background: none;
@@ -725,8 +1012,6 @@ const lightTip = computed(() => {
   color: var(--text-primary);
 }
 
-/* 输入框在容器里是「裸」的：边框与光晕都由 .search 承担，
-   否则会出现双层边框 */
 .search input:hover,
 .search input:focus {
   background: none;
@@ -741,34 +1026,29 @@ const lightTip = computed(() => {
   color: var(--text-muted);
 }
 
-/* ---------------------------------------------------------------- 视图切换 */
-
-/* 两枚等宽页签装在一条凹槽里：凹槽给出「同一组里的互斥选项」这一层语义，
-   选中项浮到 elevated 面上，未选中项留在槽里。 */
+/* 分段页签：浅灰绿凹槽 + 白色浮起选中片 */
 .tabs {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 3px;
-  margin-top: 8px;
-  padding: 3px;
-  border-radius: var(--r-sm);
+  gap: 4px;
+  margin-top: 10px;
+  padding: 4px;
+  border-radius: 11px;
   background: var(--bg-sunken);
-  border: 1px solid var(--divider);
+  border: 0;
 }
 
 .tab {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 7px;
-  height: 30px;
+  gap: 6px;
+  height: 32px;
   padding: 0 8px;
-  border-radius: var(--r-xs);
-  font-size: var(--fs-sm);
+  border-radius: 8px;
+  font-size: var(--fs-md);
   font-weight: 500;
   color: var(--text-secondary);
-  transition: background var(--dur-2) var(--ease), color var(--dur-2) var(--ease),
-    box-shadow var(--dur-2) var(--ease);
 }
 
 .tab:hover:not(.on) {
@@ -776,30 +1056,29 @@ const lightTip = computed(() => {
 }
 
 .tab.on {
-  background: var(--bg-elevated);
-  color: var(--accent);
-  box-shadow: 0 1px 3px oklch(0% 0 0 / 0.28);
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  font-weight: 600;
+  box-shadow: 0 1px 4px rgb(24 38 30 / 0.08);
 }
 
-/* 计数做成小药丸：只有真有内容时才出现，0 不值得占一格。 */
 .tab-count {
-  min-width: 17px;
-  height: 17px;
-  padding: 0 5px;
+  min-width: 19px;
+  height: 18px;
+  padding: 0 6px;
   border-radius: 999px;
-  background: var(--bg-hover);
+  background: transparent;
   color: var(--text-muted);
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 10.5px;
   font-weight: 600;
-  line-height: 17px;
+  line-height: 18px;
   text-align: center;
-  font-variant-numeric: tabular-nums;
 }
 
 .tab.on .tab-count {
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-strong);
 }
 
 /* ---------------------------------------------------------------- 列表 */
@@ -807,7 +1086,14 @@ const lightTip = computed(() => {
 .rail-body {
   flex: 1 1 auto;
   min-height: 0;
-  padding: 6px 10px;
+  padding: 0 12px 10px;
+}
+
+.rail-body .section-head {
+  padding: 12px 8px 6px;
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  color: var(--text-secondary);
 }
 
 .icon-btn.mini {
@@ -816,10 +1102,82 @@ const lightTip = computed(() => {
   border-radius: var(--r-xs);
 }
 
-/* 离线联系人：头像去色 + 整行降透明度。只降一点点 ——
-   降太多会让「离线」看起来像「已删除」。 */
+.list-row {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  margin-bottom: 4px;
+  padding: 10px 11px;
+  border: 1px solid transparent;
+  border-radius: 14px;
+  cursor: pointer;
+  transition: background var(--dur-1) var(--ease), border-color var(--dur-1) var(--ease),
+    box-shadow var(--dur-1) var(--ease);
+}
+
+.list-row:hover {
+  background: var(--bg-sunken);
+  transform: none;
+}
+
+/* B1 选中行：白底 + 浅绿描边 + 轻投影，无左侧竖条 */
+.list-row.active {
+  background: var(--bg-panel);
+  border-color: color-mix(in oklch, var(--accent) 42%, transparent);
+  box-shadow: 0 3px 10px -6px rgb(22 163 74 / 0.25);
+}
+
+.list-row.offline {
+  opacity: 0.72;
+}
+
 .list-row.offline :deep(.avatar) {
-  filter: grayscale(0.6);
+  opacity: 0.75;
+}
+
+.list-row-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.list-row-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-body);
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.tag-unconn {
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-family: var(--font-body);
+  font-size: 10px;
+  padding: 0 6px;
+}
+
+.list-row-sub {
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 移除按钮平时收起，hover 该行才出现，避免一列垃圾桶破坏纸面安静感 */
+.list-row .icon-btn.mini {
+  opacity: 0;
+  flex: 0 0 auto;
+  transition: opacity var(--dur-1) var(--ease);
+}
+
+.list-row:hover .icon-btn.mini {
+  opacity: 1;
 }
 
 .row-meta {
@@ -827,56 +1185,78 @@ const lightTip = computed(() => {
   display: flex;
   flex-direction: column;
   align-items: flex-end;
-  gap: 3px;
+  justify-content: center;
+  gap: 5px;
+  align-self: stretch;
 }
 
 .row-time {
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
 }
 
 .hint {
-  padding: 4px 12px 6px;
+  padding: 6px 10px;
   font-size: var(--fs-sm);
   color: var(--text-muted);
 }
 
-/* ---------------------------------------------------------------- 本人 */
+/* ---------------------------------------------------------------- 本人卡片（B1 SelfCard） */
 
-/* 本机身份做成一张凹面小卡（原型 .me）而不是整条 chrome 栏：
-   它和上面的联系人不是同一类东西，视觉上分开才不会看成一伙。 */
 .self-bar {
   flex: 0 0 auto;
   display: flex;
   align-items: center;
-  gap: 11px;
-  margin: 10px 14px;
-  padding: 11px;
-  border-radius: var(--r-md);
-  background: var(--bg-sunken);
-  border: 1px solid var(--divider);
+  gap: 10px;
+  margin: 8px 14px 14px;
+  padding: 10px 11px;
+  border-radius: 14px;
+  background: var(--bg-panel);
+  border: 1px solid var(--divider-strong);
+  box-shadow: 0 2px 8px -6px rgb(24 38 30 / 0.15);
+  cursor: pointer;
+  transition: border-color var(--dur-1) var(--ease);
+}
+
+.self-bar:hover {
+  border-color: #86efac;
+  background: var(--bg-panel);
 }
 
 .self-main {
   flex: 1 1 auto;
   min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 
 .self-name {
-  font-family: var(--font-display);
-  font-size: var(--fs-md);
+  font-size: 13.5px;
   font-weight: 600;
+  color: var(--text-primary);
 }
 
-/* 从触发它的那个按钮「长出来」，因此原点在左下角 */
+.self-sub {
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.self-bar > .icon-btn {
+  width: 26px;
+  height: 26px;
+  color: var(--text-muted);
+}
+
 .self-menu {
   position: absolute;
-  left: 14px;
-  bottom: 78px;
-  z-index: 30;
-  min-width: 168px;
+  left: 16px;
+  bottom: 76px;
+  z-index: 40;
+  min-width: 176px;
   padding: 6px;
   border-radius: var(--r-md);
   background: var(--bg-elevated);
@@ -896,21 +1276,33 @@ const lightTip = computed(() => {
   border-radius: var(--r-xs);
   font-size: var(--fs-md);
   color: var(--text-primary);
-  transition: background var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
 }
 
 .menu-item:hover {
   background: var(--bg-hover);
-  color: var(--accent);
+  color: var(--accent-strong);
 }
 
 /* ---------------------------------------------------------------- 建群 / 移除 */
 
+/* Modal .body 已带 14px 16px，内层只补少量内缩，避免正文左右被挤到 36px */
 .form {
   display: flex;
   flex-direction: column;
-  gap: 18px;
-  padding: 18px 20px 24px;
+  gap: 16px;
+  padding: 4px 4px 8px;
+}
+
+.form .small {
+  line-height: 1.8;
+  color: var(--text-secondary);
+}
+
+.confirm-lead {
+  font-size: var(--fs-md);
+  font-weight: 600;
+  line-height: 1.5;
+  color: var(--text-primary);
 }
 
 .field {

@@ -16,8 +16,10 @@ const props = withDefaults(
     subtitle?: string
     width?: number
     height?: number
+    /** true 时正文不加内边距，供「左树 + 右表」这类通栏分栏弹层使用（如共享中心）。 */
+    flush?: boolean
   }>(),
-  { subtitle: '', width: 760, height: 600 }
+  { subtitle: '', width: 760, height: 600, flush: false }
 )
 
 const emit = defineEmits<{ (e: 'close'): void }>()
@@ -65,7 +67,7 @@ onBeforeUnmount(() => {
           <slot name="tabs" />
         </div>
 
-        <div class="body scroll">
+        <div class="body scroll" :class="{ 'body--flush': flush }">
           <slot />
         </div>
 
@@ -179,6 +181,12 @@ h2 {
   min-height: 0;
   background: var(--bg-panel);
   padding: 14px 16px;
+}
+
+/* 通栏分栏弹层自己管理各栏内边距；overflow 交给内部滚动区，避免双重滚动条 */
+.body--flush {
+  padding: 0;
+  overflow: hidden;
 }
 
 .foot {

@@ -33,16 +33,19 @@ const selfId = computed(() => peers.self?.nodeId ?? '')
 /** 在群人数（用后端算好的 active，而不是 state 缓存）。 */
 const memberCount = computed(() => props.group.members.filter((m) => m.active).length)
 
-/** 在线成员数（按节点目录的口径，与会话状态行一致）。 */
-const onlineCount = computed(
-  () => props.group.members.filter((m) => m.active && isOnline(m)).length
-)
+/** 在线成员数（走 group store 的统一口径，与会话状态行一致）。 */
+const onlineCount = computed(() => groups.onlineCount(props.group))
 
 /** 本机在该群的成员记录（可能不存在：还没同步到这个群）。 */
 const me = computed(() => groups.meIn(props.group, selfId.value))
 
 /** 本机是否仍在群。取不到自己时按「不在」处理：宁可少给操作入口。 */
 const inGroup = computed(() => !!me.value?.active)
+
+/** 底部是否存在「退出群 / 解散群」动作；没有时不渲染空 footer 边框。 */
+const showFooterAction = computed(
+  () => props.group.state !== 'dissolved' && (props.group.isOwner || inGroup.value)
+)
 
 function isOnline(m: GroupMember): boolean {
   const p = peers.byId(m.nodeId)
@@ -95,11 +98,23 @@ async function submitRename(): Promise<void> {
 }
 
 // ---------------------------------------------------------------- 加人
-/** 可加入的候选：本机已知、且不在群里的 active 节点。 */
+/**
+ * 可加入的候选：本机已知、且当前【不在群里】的节点。
+ *
+ * 只排除 active 成员：已退出 / 已移出的成员记录虽然还留在 group.members 里
+ * 作审计与票号对账，但后端 AddMember（g.Admit 发更高新票）支持把他们重新拉回 ——
+ * 退出确认框承诺的「群主之后可以再次把你拉回群」正是靠这条路径兑现。
+ */
 const adding = ref(false)
 const candidates = computed(() =>
-  peers.peers.filter((p) => !props.group.members.some((m) => m.nodeId === p.nodeId))
+  peers.peers.filter((p) => !props.group.members.some((m) => m.active && m.nodeId === p.nodeId))
 )
+
+/** 重新加回候选行上标注其历史状态（已退出 / 已移出）；纯新成员返回空串。 */
+function candidateTag(nodeId: string): string {
+  const m = props.group.members.find((x) => x.nodeId === nodeId)
+  return m ? groups.memberStateLabel(m) : ''
+}
 
 async function addMember(nodeId: string): Promise<void> {
   busy.value = true
@@ -199,7 +214,7 @@ async function leaveGroup(): Promise<void> {
       <div class="section-head">
         <span>成员 · {{ memberCount }}</span>
         <button
-          v-if="group.isOwner"
+          v-if="group.isOwner && group.state !== 'dissolved'"
           class="icon-btn mini"
           title="添加成员"
           aria-label="添加成员"
@@ -216,12 +231,14 @@ async function leaveGroup(): Promise<void> {
           v-for="p in candidates"
           :key="p.nodeId"
           class="pick"
+          :title="candidateTag(p.nodeId) ? '将该成员重新拉回群' : '添加到群'"
           :disabled="busy"
           @click="addMember(p.nodeId)"
         >
           <Avatar :seed="p.nodeId" :name="p.displayName" :size="26" :online="null" />
           <span class="nowrap">{{ p.displayName }}</span>
           <span class="spacer" />
+          <span v-if="candidateTag(p.nodeId)" class="tag warn">{{ candidateTag(p.nodeId) }}</span>
           <Icon name="plus" :size="14" />
         </button>
       </div>
@@ -273,7 +290,7 @@ async function leaveGroup(): Promise<void> {
         - 已退出 → 什么也不给（重复退出没有意义）
       两者都不可撤销，所以都走二次确认。
     -->
-    <template #footer>
+    <template v-if="showFooterAction" #footer>
       <button
         v-if="group.isOwner && group.state !== 'dissolved'"
         class="btn btn-danger"
@@ -303,7 +320,7 @@ async function leaveGroup(): Promise<void> {
     @close="confirmingLeave = false"
   >
     <div class="form">
-      <div>将退出「{{ group.name }}」。</div>
+      <div class="confirm-lead">将退出「{{ group.name }}」。</div>
       <div class="faint small">
         退出会立即在本机生效，不需要群主在线。你仍会保留该群的历史消息，
         但它不会再接收新消息；群主之后可以再次把你拉回群。
@@ -327,7 +344,7 @@ async function leaveGroup(): Promise<void> {
     @close="confirmingDissolve = false"
   >
     <div class="form">
-      <div>将解散「{{ group.name }}」。</div>
+      <div class="confirm-lead">将解散「{{ group.name }}」。</div>
       <div class="faint small">
         解散后所有成员会收到通知，且都不能再向该群发送消息。成员记录与历史消息会保留，
         但群不再接收新的消息。
@@ -342,11 +359,24 @@ async function leaveGroup(): Promise<void> {
 </template>
 
 <style scoped>
+/* Modal .body 已提供 14px 16px 内边距，这里只补少量内缩，避免叠加成 36px */
 .form {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  padding: 16px 20px 24px;
+  padding: 2px 4px 8px;
+}
+
+.form .small {
+  line-height: 1.8;
+  color: var(--text-secondary);
+}
+
+.confirm-lead {
+  font-size: var(--fs-md);
+  font-weight: 600;
+  line-height: 1.5;
+  color: var(--text-primary);
 }
 
 .rename {
@@ -366,10 +396,10 @@ async function leaveGroup(): Promise<void> {
 }
 
 .banner.warn {
-  padding: 8px 10px;
+  padding: 8px 12px;
   border-radius: var(--r-sm);
-  background: var(--danger-soft);
-  color: var(--danger);
+  background: var(--warn-soft);
+  color: var(--warn);
   font-size: var(--fs-sm);
 }
 
@@ -423,8 +453,8 @@ async function leaveGroup(): Promise<void> {
 }
 
 .tag.warn {
-  background: var(--danger-soft);
-  color: var(--danger);
+  background: var(--warn-soft);
+  color: var(--warn);
 }
 
 .picks {

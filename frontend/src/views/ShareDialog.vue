@@ -1,8 +1,10 @@
 <script setup lang="ts">
 /**
- * 共享文件（独立弹框，FR-14）。
+ * 共享文件一级页面（FR-14，方案 B 的 B9 / B2）。
  *
- * 布局照产品给的参照页面：左边选共享、右边文件树、顶上一排动作 + 搜索。
+ * 不是弹框：挂在 App 主栅格里，保留最左 64px 窄轨，右侧替换为
+ * 「76px 通栏页头 + 左 280px 共享来源栏 + 右共享文件主区」。返回聊天靠窄轨
+ * 「聊天」、页头右上关闭钮或 Esc（经快捷键派发器层栈）。
  *
  * 右侧是【树】而不是平铺表格：清单里只有文件与空目录，中间目录由路径推导
  * （见 utils/share.ts 的 buildItemTree）。树让「目录」成为一个能勾选的对象 ——
@@ -21,11 +23,12 @@
  * 正因为进度不在这里，受理成功后直接跳到「文件传输」页 —— 用户点完下载最想看到的是
  * 它开始动了，留在本弹框里等于让他自己去另一个弹层追进度。
  */
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import Icon from '../components/Icon.vue'
 import Modal from '../components/Modal.vue'
 import { getApi } from '../api'
+import { pushHotkeyLayer } from '../hotkeys/dispatcher'
 import { pickShareTarget, type ShareTargetKind } from '../api/dialog'
 import { fileSize, listTime } from '../utils/format'
 import {
@@ -189,6 +192,21 @@ const checkedSize = computed(() =>
   items.value.filter((i) => checked.value.includes(i.path)).reduce((sum, i) => sum + i.size, 0)
 )
 
+const fileItemCount = computed(() => items.value.filter((i) => !i.isDir).length)
+
+/** 当前共享里已托管到服务端的条目数（用于已选信息卡的摘要标签）。 */
+const hostedItemCount = computed(() => items.value.filter((i) => i.hosted).length)
+
+/** 已选信息卡右上角状态胶囊文案：只陈述源码已有的 mine / online / hosted 事实。 */
+const selectedStatusText = computed(() => {
+  const s = selected.value
+  if (!s) return ''
+  if (s.mine) return '当前为本机发布，可管理可见性与托管'
+  if (s.online) return s.hosted ? '共享方在线 · 清单含托管内容' : '共享方在线，可直接下载'
+  if (s.hosted) return '清单来自服务端托管，可浏览目录'
+  return '共享方离线，暂时无法下载'
+})
+
 async function unpublish(): Promise<void> {
   const s = selected.value
   if (!s?.mine) return
@@ -217,6 +235,22 @@ async function refreshNow(): Promise<void> {
       ui.notify(`已刷新「${updated.name}」：${updated.fileCount} 个条目`)
     }
     await loadItems()
+    void loadUsage()
+  } catch (e: any) {
+    itemsError.value = String(e?.message ?? e)
+  } finally {
+    busy.value = false
+  }
+}
+
+/** 左树「刷新」：重拉共享来源列表（ mine + remote 分组），并同步当前选中项的文件清单。 */
+async function refreshSources(): Promise<void> {
+  busy.value = true
+  itemsError.value = ''
+  try {
+    await shares.refresh()
+    ensureSelection()
+    if (selected.value) await loadItems()
     void loadUsage()
   } catch (e: any) {
     itemsError.value = String(e?.message ?? e)
@@ -481,13 +515,26 @@ async function submitWizard(): Promise<void> {
 
 // ---------------------------------------------------------------- 启动
 
+let popLayer: (() => void) | null = null
+
 onMounted(async () => {
+  popLayer = pushHotkeyLayer({
+    onEsc: () => {
+      // 发布/可见性向导（Modal）压在上方时由向导自己接 Esc
+      if (!wizard.value) ui.closePanel()
+    }
+  })
   await shares.refresh()
   ensureSelection()
   if (!groups.groups.length) {
     // 群可见性需要群清单；失败不影响其它功能（只是「仅群组」暂时选不出来）。
     await groups.refresh().catch(() => undefined)
   }
+})
+
+onBeforeUnmount(() => {
+  popLayer?.()
+  popLayer = null
 })
 
 // 清单被事件驱动刷新后（发布 / 取消 / 刷新索引），选中态要跟着收敛。
@@ -501,55 +548,93 @@ watch(selectedId, () => {
 </script>
 
 <template>
-  <Modal title="共享文件" :subtitle="`我发布 ${shares.mine.length} 条 · 可见他人 ${shares.remote.length} 条`" :width="1000"
-    :height="680" @close="ui.closePanel()">
-    <!-- 搜索照参照页面放在标题右侧；但【输入即过滤】，不另设一个只起装饰作用的
-         「查找」按钮 —— 一个点了没反应（或必须点）的按钮是纯负担。 -->
-    <template #head>
-      <label class="search">
-        <Icon name="search" :size="14" />
-        <input v-model="query" type="text" placeholder="搜索文件…" spellcheck="false" :disabled="!selected" />
-        <button v-if="query" class="icon-btn mini" title="清除" @click="query = ''">
-          <Icon name="x" :size="12" />
+  <div class="share-page">
+    <!-- B9 PageHeader：通栏 76px 白底，左标题 + 副标题，右侧文件搜索 + 返回按钮 -->
+    <header class="page-head">
+      <div class="ph-left">
+        <h2>共享文件</h2>
+        <p>我发布 {{ shares.mine.length }} 条 · 可见他人 {{ shares.remote.length }} 条</p>
+      </div>
+      <div class="ph-right">
+        <label class="search">
+          <Icon name="search" :size="14" />
+          <input v-model="query" type="text" placeholder="搜索文件…" spellcheck="false" :disabled="!selected" />
+          <button v-if="query" type="button" class="icon-btn mini" title="清除" aria-label="清除搜索" @click="query = ''">
+            <Icon name="x" :size="12" />
+          </button>
+        </label>
+        <button class="close-page-btn" type="button" title="返回聊天 (Esc)" aria-label="返回聊天" @click="ui.closePanel()">
+          <Icon name="x" :size="16" />
         </button>
-      </label>
-    </template>
+      </div>
+    </header>
 
     <div class="share">
-      <!-- 左：两级树 -->
-      <div class="tree scroll">
-        <div v-if="shares.error" class="banner err">{{ shares.error }}</div>
-
-        <template v-for="g in tree" :key="g.key">
-          <button class="group" @click="toggleGroup(g.key)">
-            <Icon name="chevron" :size="13" class="group__caret" :class="{ folded: collapsed[g.key] }" />
-            <span class="group__label nowrap">{{ g.label }}</span>
-            <span v-if="g.online !== null" class="dot dot--static" :class="{ online: g.online }" />
-            <span class="group__count mono">({{ g.count }})</span>
+      <!-- 左：B9 ShareSources（280px，共享来源树 + 底部可见性与托管说明卡） -->
+      <aside class="tree-col">
+        <div class="tree-head">
+          <span class="tree-title">共享来源</span>
+          <button class="tree-refresh" :disabled="busy" title="刷新共享列表与当前清单" @click="refreshSources">
+            <Icon name="refresh" :size="12" />刷新
           </button>
+        </div>
 
-          <template v-if="!collapsed[g.key]">
-            <button v-for="s in g.shares" :key="s.shareId" class="node" :class="{ on: selectedId === s.shareId }"
-              @click="selectSharing(s)">
-              <Icon name="folder" :size="14" class="node__icon" />
-              <span class="node__name nowrap">{{ s.name }}</span>
-              <span class="tag">{{ s.visibilityText }}</span>
-              <!-- 托管标记：清单来自服务端，owner 离线也能点开目录。
-                   不加的话它和「对方在线」的条目看起来一模一样，用户会在
-                   点下载时才被告知对方不在线。 -->
-              <span v-if="s.hosted" class="tag" title="清单来自服务端托管，owner 离线也能浏览目录">托管</span>
-              <span class="node__meta mono faint">{{ s.fileCount }} 项</span>
+        <div class="tree scroll">
+          <div v-if="shares.error" class="banner err">{{ shares.error }}</div>
+
+          <template v-for="g in tree" :key="g.key">
+            <button class="group" type="button" @click="toggleGroup(g.key)">
+              <Icon name="chevron" :size="12" class="group__caret" :class="{ folded: collapsed[g.key] }" />
+              <span class="group__label nowrap">{{ g.label }}</span>
+              <span v-if="g.online !== null" class="dot dot--static" :class="{ online: g.online }" />
+              <span class="group__count mono">({{ g.count }})</span>
             </button>
-            <div v-if="!g.shares.length" class="node-empty faint small">
-              <template v-if="g.key === 'mine'">还没有发布任何共享，点上方「共享文件 / 共享文件夹」开始。</template>
-              <template v-else>这个联系人还没有共享。</template>
-            </div>
-          </template>
-        </template>
-      </div>
 
-      <!-- 右：工具栏 + 表格 -->
+            <template v-if="!collapsed[g.key]">
+              <button v-for="s in g.shares" :key="s.shareId" type="button" class="node" :class="{ on: selectedId === s.shareId }"
+                @click="selectSharing(s)">
+                <span class="node__name nowrap" :title="s.name">{{ s.name }}</span>
+                <span class="node__meta">{{ s.fileCount }} 项</span>
+                <span class="node-tag">{{ s.visibilityText }}</span>
+                <!-- 托管标记：清单来自服务端，owner 离线也能点开目录。 -->
+                <span v-if="s.hosted" class="node-tag node-tag--hosted" title="清单来自服务端托管，owner 离线也能浏览目录">托管</span>
+              </button>
+              <div v-if="!g.shares.length" class="node-empty faint small">
+                <template v-if="g.key === 'mine'">还没有发布任何共享，点右侧「共享文件 / 共享文件夹」开始。</template>
+                <template v-else>这个联系人还没有共享。</template>
+              </div>
+            </template>
+          </template>
+        </div>
+
+        <div class="legend-card">
+          <div class="legend-title">可见性与托管说明</div>
+          <p>• 可见性：指定人（默认最安全）/ 所有人 / 仅群组。</p>
+          <p>• 标记「托管」的清单在发布者离线时也能浏览目录。</p>
+          <p class="legend-mint">• 选中「我的共享」可取消共享、设置可见性或托管文件。</p>
+        </div>
+      </aside>
+
+      <!-- 右：已选信息卡 + 分组工具栏 + 白底表格卡 + 底部状态行（铺在纸底上） -->
       <div class="main">
+        <div v-if="selected" class="selected-info">
+          <div class="si-row">
+            <div class="si-title">
+              <span class="si-name nowrap" :title="selected.name">已选：{{ selected.mine ? '我的共享' : '他人共享' }} / {{ selected.name }}</span>
+              <span class="tag">{{ selected.visibilityText }}</span>
+              <span v-if="hostedItemCount" class="tag ok">含 {{ hostedItemCount }} 项已托管内容</span>
+            </div>
+            <span class="si-pill" :class="{ 'si-pill--muted': !selected.mine && !selected.online }">
+              <span class="dot dot--static" :class="selected.mine || selected.online ? 'online' : 'warn'" />
+              {{ selectedStatusText }}
+            </span>
+          </div>
+          <div class="si-sub faint small nowrap" :title="selected.mine ? selected.rootPath : selected.ownerName">
+            <template v-if="selected.mine">本机路径 {{ selected.rootPath || '—' }} · 立即刷新＝重扫磁盘索引</template>
+            <template v-else>发布者 {{ selected.ownerName }} · {{ selected.online ? '在线' : downloadHint }}</template>
+          </div>
+        </div>
+
         <!-- 按作用对象分组：发布 / 对选中共享的操作 / 对勾选条目的主操作。
              分组而不是平铺在一行，一是窄窗口下换行时会按组整块换（不会出现
              「共享文件」与「件夹」被拆到两行的中间状态），二是让「谁是主操作」一眼可辨。 -->
@@ -579,7 +664,7 @@ watch(selectedId, () => {
 
           <span class="spacer" />
 
-          <button v-if="selected?.mine && checked.length && hostableCount" class="btn btn-soft"
+          <button v-if="selected?.mine && checked.length && hostableCount" class="btn btn-soft host-btn"
             :disabled="hostingBusy" :title="'把所选文件的内容上传到服务端，共享方离线时别人也能下载'"
             @click="hostSelected">
             <Icon name="upload" :size="14" />{{ hostingBusy ? '托管中…' : `托管所选 (${hostableCount})` }}
@@ -601,68 +686,71 @@ watch(selectedId, () => {
 
         <div v-if="itemsError" class="banner err">{{ itemsError }}</div>
 
-        <template v-if="!selected">
-          <div class="empty">
-            <div class="empty-title">从左侧选择一条共享</div>
-            <div class="faint small">查看它的文件清单，再勾选下载；发布入口在左上角的两个按钮。</div>
-          </div>
-        </template>
+        <div v-if="!selected" class="empty">
+          <div class="empty-title">从左侧选择一条共享</div>
+          <div class="faint small">查看它的文件清单，再勾选下载；发布入口在上方「共享文件 / 共享文件夹」。</div>
+        </div>
 
         <template v-else>
-          <div class="thead">
-            <span class="c-check">
-              <input type="checkbox" :checked="allChecked" :indeterminate.prop="!allChecked && checked.length > 0"
-                :disabled="!visibleItems.length" @change="toggleAll" />
-            </span>
-            <span>名称</span>
-            <span class="c-size">大小</span>
-            <span class="c-time">时间</span>
-            <span class="c-vis">可见性</span>
-          </div>
-
-          <div class="rows scroll">
-            <div v-if="itemsLoading" class="hint faint small">正在读取清单…</div>
-            <div v-else-if="!items.length" class="hint faint small">这条共享里没有文件。</div>
-            <div v-else-if="!visibleItems.length" class="hint faint small">
-              没有匹配「{{ query }}」的文件。
-            </div>
-            <!-- 行是 <label>：点行即勾选。目录的展开由箭头独占（click.stop.prevent
-                 同时挡住 label 转发出来的勾选与箭头自身可能带出的默认行为）。 -->
-            <label v-for="row in rows" :key="row.path" class="row" :class="{ 'row--dir': row.isDir }">
+          <div class="table-card">
+            <div class="thead">
               <span class="c-check">
-                <input type="checkbox" :checked="rowChecked(row)" :indeterminate.prop="rowIndeterminate(row)"
-                  @change="toggleRow(row)" />
+                <input type="checkbox" :checked="allChecked" :indeterminate.prop="!allChecked && checked.length > 0"
+                  :disabled="!visibleItems.length" @change="toggleAll" />
               </span>
-              <span class="c-name nowrap" :style="{ paddingLeft: row.depth * 14 + 'px' }">
-                <button v-if="row.isDir && row.hasChildren" class="row__caret"
-                  :title="row.expanded ? '收起' : '展开'" @click.stop.prevent="toggleDir(row)">
-                  <Icon name="chevron" :size="12" :class="{ folded: !row.expanded }" />
-                </button>
-                <span v-else class="row__caret" />
-                <Icon :name="row.isDir ? 'folder' : 'file'" :size="14" class="row__icon" />
-                <span class="row__name" :title="row.path">{{ row.name }}</span>
-                <!-- 目录行直接给出子树合计：不展开也知道这一包值不值得下。 -->
-                <span v-if="row.isDir" class="row__count faint mono small">{{ row.count }} 项</span>
-                <!-- 已托管 = 内容已在服务端：共享方离线时别人也能下载。 -->
-                <span v-else-if="row.item?.hosted" class="row__count faint mono small" title="内容已托管到服务端，共享方离线时也能下载">已托管</span>
-              </span>
-              <span class="c-size mono faint">{{ sizeOf(row) }}</span>
-              <span class="c-time faint">{{ mtimeOf(row) }}</span>
-              <!-- 可见性是整条共享的属性：每行显示同一个值（照参照页面把密码列放在
-                   这一列的位置）。用淡色文字而不是 .tag —— 每一行都挂一个绿色药丸
-                   只是噪音。 -->
-              <span class="c-vis faint">{{ selected.visibilityText }}</span>
-            </label>
+              <span>名称</span>
+              <span class="c-size">大小</span>
+              <span class="c-time">时间</span>
+              <span class="c-vis">可见性</span>
+            </div>
+
+            <div class="rows scroll">
+              <div v-if="itemsLoading" class="hint faint small">正在读取清单…</div>
+              <div v-else-if="!items.length" class="hint faint small">这条共享里没有文件。</div>
+              <div v-else-if="!visibleItems.length" class="hint faint small">
+                没有匹配「{{ query }}」的文件。
+              </div>
+              <!-- 行是 <label>：点行即勾选。目录的展开由箭头独占（click.stop.prevent
+                   同时挡住 label 转发出来的勾选与箭头自身可能带出的默认行为）。 -->
+              <label v-for="row in rows" :key="row.path" class="row"
+                :class="{ 'row--dir': row.isDir, 'row--checked': rowChecked(row) }">
+                <span class="c-check">
+                  <input type="checkbox" :checked="rowChecked(row)" :indeterminate.prop="rowIndeterminate(row)"
+                    @change="toggleRow(row)" />
+                </span>
+                <span class="c-name nowrap" :style="{ paddingLeft: row.depth * 14 + 'px' }">
+                  <button v-if="row.isDir && row.hasChildren" class="row__caret"
+                    :title="row.expanded ? '收起' : '展开'" @click.stop.prevent="toggleDir(row)">
+                    <Icon name="chevron" :size="12" :class="{ folded: !row.expanded }" />
+                  </button>
+                  <span v-else class="row__caret" />
+                  <Icon :name="row.isDir ? 'folder' : 'file'" :size="14" class="row__icon" />
+                  <span class="row__name" :title="row.path">{{ row.name }}</span>
+                  <!-- 目录行直接给出子树合计：不展开也知道这一包值不值得下。 -->
+                  <span v-if="row.isDir" class="row__count faint mono small">{{ row.count }} 项</span>
+                  <!-- 已托管 = 内容已在服务端：共享方离线时别人也能下载。 -->
+                  <span v-else-if="row.item?.hosted" class="tag ok row__tag" title="内容已托管到服务端，共享方离线时也能下载">已托管</span>
+                </span>
+                <span class="c-size mono faint">{{ sizeOf(row) }}</span>
+                <span class="c-time faint">{{ mtimeOf(row) }}</span>
+                <!-- 可见性是整条共享的属性：每行显示同一个值（照参照页面把密码列放在
+                     这一列的位置）。用淡色文字而不是 .tag —— 每一行都挂一个绿色药丸
+                     只是噪音。 -->
+                <span class="c-vis faint">{{ selected.visibilityText }}</span>
+              </label>
+            </div>
           </div>
 
-          <div class="foot faint small">
-            <span>{{ items.length }} 项<template v-if="checked.length">，已选 {{ checked.length }} 项 · {{
+          <div class="foot small">
+            <span class="faint">{{ fileItemCount }} 个文件条目（共 {{ items.length }} 行含目录）<template v-if="checked.length">，已选 {{ checked.length }} 项 · {{
               fileSize(checkedSize) }}</template></span>
-            <span v-if="selected.mine && usageText" class="faint small">{{ usageText }}</span>
             <span class="spacer" />
-            <span v-if="selected.mine">这是你发布的共享，无需下载</span>
-            <span v-else-if="!selected.online && selected.hosted">共享方离线：目录来自服务端托管，可浏览；下载需对方在线</span>
-            <span v-else-if="!selected.online">共享方离线：清单只能浏览，下载会失败</span>
+            <template v-if="selected.mine">
+              <span v-if="usageText" class="foot-mint">{{ usageText }} · </span>
+              <span class="foot-mint">这是你发布的共享，无需下载</span>
+            </template>
+            <span v-else-if="!selected.online && selected.hosted" class="faint">共享方离线：目录来自服务端托管，可浏览；下载需对方在线</span>
+            <span v-else-if="!selected.online" class="foot-warn">共享方离线：清单只能浏览，下载会失败</span>
           </div>
         </template>
       </div>
@@ -757,29 +845,106 @@ watch(selectedId, () => {
         </button>
       </template>
     </Modal>
-  </Modal>
+  </div>
 </template>
 
 <style scoped>
-.share {
-  display: grid;
-  grid-template-columns: 268px minmax(0, 1fr);
-  height: 100%;
+/* B9 整页：通栏 76px 页头 + 下方「280px 共享来源 + 弹性共享主区」，铺在窄轨右侧 */
+.share-page {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
   min-height: 0;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg-base);
 }
 
-/* 标题右侧的搜索：与联系人列表的搜索同一套观感 */
+.page-head {
+  flex: 0 0 auto;
+  height: 76px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 0 24px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--divider);
+}
+
+.ph-left {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ph-left h2 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 28px;
+  color: var(--text-primary);
+}
+
+.ph-left p {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 16px;
+  color: var(--text-secondary);
+}
+
+.ph-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 0 0 auto;
+}
+
+.close-page-btn {
+  width: 32px;
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 10px;
+  background: var(--bg-sunken);
+  color: var(--text-secondary);
+  transition: background var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
+}
+
+.close-page-btn:hover {
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+
+.share {
+  display: grid;
+  grid-template-columns: 280px minmax(0, 1fr);
+  flex: 1 1 auto;
+  min-height: 0;
+  background: var(--bg-base);
+}
+
+/* 页头右侧搜索：B9 浅底圆角输入框 */
 .search {
   display: flex;
   align-items: center;
-  gap: 6px;
-  width: 220px;
-  height: 30px;
-  padding: 0 8px;
+  gap: 7px;
+  width: 248px;
+  height: 36px;
+  padding: 0 12px;
   border: 1px solid var(--divider);
-  border-radius: var(--r-sm);
-  background: var(--bg-elevated);
+  border-radius: 10px;
+  background: var(--bg-sunken);
   color: var(--text-muted);
+  transition: border-color var(--dur-1) var(--ease), background var(--dur-1) var(--ease);
+}
+
+.search:focus-within {
+  background: var(--bg-panel);
+  border-color: var(--accent);
 }
 
 .search input {
@@ -801,34 +966,83 @@ watch(selectedId, () => {
 
 /* ---------------------------------------------------------------- 左树 */
 
+.tree-col {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  padding: 16px 16px 16px;
+  background: color-mix(in oklch, var(--accent) 3%, var(--bg-panel));
+  border-right: 1px solid var(--divider);
+}
+
+.tree-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex: 0 0 auto;
+  padding: 0 2px;
+}
+
+.tree-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.tree-refresh {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--divider);
+  border-radius: 999px;
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  font-size: var(--fs-xs);
+  transition: border-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
+}
+
+.tree-refresh:hover:not(:disabled) {
+  background: var(--accent-soft);
+  border-color: transparent;
+  color: var(--accent-strong);
+}
+
 .tree {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
+  flex: 1 1 auto;
   min-height: 0;
-  padding: 0 8px;
-  border-right: 1px solid var(--divider);
+  padding-right: 2px;
+}
+
+.tree .banner {
+  margin: 0 0 4px;
+  border-radius: var(--r-sm);
 }
 
 .group {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   width: 100%;
-  padding: 7px 8px 5px;
-  color: var(--text-muted);
-  font-size: var(--fs-xs);
-  letter-spacing: 0.04em;
+  padding: 8px 6px 4px;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
 }
 
 .group__label {
   flex: 1 1 auto;
   min-width: 0;
   text-align: left;
-  text-transform: uppercase;
 }
 
 .group__caret {
+  color: var(--text-muted);
   transition: transform var(--dur-1) var(--ease);
 }
 
@@ -837,18 +1051,21 @@ watch(selectedId, () => {
 }
 
 .group__count {
-  font-size: var(--fs-xs);
+  font-size: 11px;
+  color: var(--text-muted);
 }
 
+/* B9 共享条目行：名称 + N 项 + 指定人(1) 标签，选中浅绿底 + 细绿边 */
 .node {
   display: flex;
   align-items: center;
   gap: 6px;
   width: 100%;
-  padding: 7px 8px;
+  padding: 8px 9px 8px 20px;
   border: 1px solid transparent;
-  border-radius: var(--r-md);
+  border-radius: 10px;
   text-align: left;
+  transition: background var(--dur-1) var(--ease), border-color var(--dur-1) var(--ease);
 }
 
 .node:hover {
@@ -856,29 +1073,77 @@ watch(selectedId, () => {
 }
 
 .node.on {
-  border-color: var(--accent);
   background: var(--accent-soft);
+  border-color: color-mix(in oklch, var(--accent) 28%, transparent);
 }
 
-.node__icon {
-  flex: 0 0 auto;
-  color: var(--text-secondary);
+.node.on .node__name {
+  color: var(--text-primary);
+  font-weight: 600;
 }
 
 .node__name {
   flex: 1 1 auto;
   min-width: 0;
-  font-size: var(--fs-sm);
+  font-size: 12px;
   font-weight: 500;
+  color: var(--text-primary);
 }
 
 .node__meta {
   flex: 0 0 auto;
-  font-size: var(--fs-xs);
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.node-tag {
+  flex: 0 0 auto;
+  max-width: 74px;
+  padding: 1px 6px;
+  border-radius: 7px;
+  background: color-mix(in oklch, var(--bg-sunken) 85%, var(--bg-panel));
+  color: var(--text-secondary);
+  font-size: 10px;
+  line-height: 15px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.node-tag--hosted {
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+
+.legend-card {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px;
+  border-radius: 14px;
+  background: color-mix(in oklch, var(--accent) 8%, var(--bg-panel));
+}
+
+.legend-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.legend-card p {
+  margin: 0;
+  font-size: 10.5px;
+  line-height: 16px;
+  color: var(--text-secondary);
+}
+
+.legend-card .legend-mint {
+  color: var(--accent-strong);
 }
 
 .node-empty {
-  padding: 2px 10px 8px;
+  padding: 2px 8px 8px 20px;
   line-height: 1.6;
 }
 
@@ -887,7 +1152,72 @@ watch(selectedId, () => {
 .main {
   display: flex;
   flex-direction: column;
+  gap: 14px;
   min-height: 0;
+  padding: 20px 24px 18px;
+  overflow: hidden;
+}
+
+.selected-info {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 14px 16px;
+  border: 1px solid var(--divider);
+  border-radius: 16px;
+  background: var(--bg-panel);
+}
+
+.si-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+
+.si-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.si-name {
+  min-width: 0;
+  font-size: var(--fs-md);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.si-title .tag {
+  flex: 0 0 auto;
+}
+
+.si-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+}
+
+.si-pill--muted {
+  background: var(--bg-sunken);
+  color: var(--text-muted);
+}
+
+.si-sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: var(--fs-xs);
 }
 
 .toolbar {
@@ -898,8 +1228,6 @@ watch(selectedId, () => {
   flex-wrap: wrap;
   gap: 6px;
   flex: 0 0 auto;
-  padding: 12px 16px;
-  border-bottom: 1px solid var(--divider);
 }
 
 .grp {
@@ -910,14 +1238,30 @@ watch(selectedId, () => {
   flex: 0 0 auto;
 }
 
+.host-btn:not(:disabled) {
+  background: var(--accent-soft);
+  border-color: transparent;
+  color: var(--accent-strong);
+}
+
+.host-btn:hover:not(:disabled) {
+  background: color-mix(in oklch, var(--accent) 20%, var(--bg-panel));
+  border-color: transparent;
+}
+
 .spacer {
   flex: 1 1 0;
 }
 
 .banner {
-  margin: 10px 16px 0;
-  border-radius: var(--r-md);
+  flex: 0 0 auto;
+  border-radius: var(--r-sm);
   border-bottom: 0;
+}
+
+.banner.err {
+  background: var(--danger-soft);
+  color: var(--danger);
 }
 
 .empty {
@@ -925,33 +1269,43 @@ watch(selectedId, () => {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: 8px;
   flex: 1 1 auto;
   text-align: center;
 }
 
-/* 用 grid 让表头与数据行共用同一套列宽（分开写迟早对不齐）。
-   没有「路径」列：结构由缩进与展开表达，再铺一列重复的路径只是噪音。 */
+/* 表格装进白底圆角卡，铺在纸底（--bg-base）上；表头与数据行共用同一套 grid 列宽 */
+.table-card {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  background: var(--bg-panel);
+  border: 1px solid var(--divider);
+  border-radius: 16px;
+  overflow: hidden;
+}
+
 .thead,
 .row {
   display: grid;
-  grid-template-columns: 30px minmax(0, 1fr) 84px 92px 96px;
+  grid-template-columns: 30px minmax(0, 1fr) 88px 142px 96px;
   align-items: center;
   gap: 8px;
 }
 
 .thead {
   flex: 0 0 auto;
-  padding: 8px 16px;
+  padding: 9px 14px;
+  background: var(--bg-panel);
   border-bottom: 1px solid var(--divider);
   color: var(--text-muted);
   font-size: var(--fs-xs);
-  letter-spacing: 0.04em;
 }
 
-/* 表头的「名称」要让开行首那个折叠箭头占位，否则它比下面所有行的图标都靠左 */
+/* 表头「名称」对齐下方行的文件/文件夹图标左缘（16px 折叠箭头位 + 5px 间距） */
 .thead>span:nth-child(2) {
-  padding-left: 16px;
+  padding-left: 21px;
 }
 
 .rows {
@@ -960,7 +1314,7 @@ watch(selectedId, () => {
 }
 
 .row {
-  padding: 6px 16px;
+  padding: 10px 14px;
   border-bottom: 1px solid var(--divider);
   font-size: var(--fs-sm);
   cursor: default;
@@ -968,6 +1322,11 @@ watch(selectedId, () => {
 
 .row:hover {
   background: var(--bg-hover);
+}
+
+.row--checked,
+.row--checked:hover {
+  background: color-mix(in oklch, var(--accent-soft) 78%, var(--bg-panel));
 }
 
 .c-check {
@@ -991,7 +1350,12 @@ watch(selectedId, () => {
 .c-size,
 .c-time,
 .c-vis {
-  text-align: right;
+  text-align: left;
+  font-size: var(--fs-xs);
+}
+
+.c-time {
+  font-size: var(--fs-xs);
 }
 
 /* 折叠箭头：固定占位，保证同级目录与文件的图标左边缘对齐（对齐一乱树就读不出来）。
@@ -1008,7 +1372,7 @@ watch(selectedId, () => {
 button.row__caret {
   padding: 0;
   border: 0;
-  border-radius: var(--r-sm);
+  border-radius: var(--r-xs);
   background: transparent;
   color: var(--text-secondary);
   cursor: pointer;
@@ -1039,6 +1403,10 @@ button.row__caret:hover {
   flex: 0 0 auto;
 }
 
+.row__tag {
+  flex: 0 0 auto;
+}
+
 /* 目录行名字加重，让容器与叶子在快速扫视时能分开 */
 .row--dir .row__name {
   font-weight: 500;
@@ -1051,9 +1419,19 @@ button.row__caret:hover {
 .foot {
   display: flex;
   align-items: center;
+  gap: 6px;
   flex: 0 0 auto;
-  padding: 8px 16px;
-  border-top: 1px solid var(--divider);
+  padding: 0 2px;
+}
+
+.foot-mint {
+  color: var(--accent-strong);
+  font-size: var(--fs-xs);
+}
+
+.foot-warn {
+  color: var(--warn);
+  font-size: var(--fs-xs);
 }
 
 /* ---------------------------------------------------------------- 向导 */
@@ -1076,11 +1454,13 @@ button.row__caret:hover {
 }
 
 .readonly {
-  padding: 7px 9px;
+  padding: 8px 10px;
   border: 1px solid var(--divider);
   border-radius: var(--r-sm);
   background: var(--bg-sunken);
   color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .path-row {
@@ -1096,17 +1476,21 @@ button.row__caret:hover {
 .picks {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  max-height: 150px;
+  gap: 2px;
+  max-height: 156px;
   overflow: auto;
+  padding: 2px;
+  border: 1px solid var(--divider);
+  border-radius: var(--r-sm);
+  background: var(--bg-elevated);
 }
 
 .pick {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 4px 6px;
-  border-radius: var(--r-sm);
+  padding: 6px 8px;
+  border-radius: var(--r-xs);
   cursor: pointer;
 }
 
@@ -1120,9 +1504,9 @@ button.row__caret:hover {
 
 .warn {
   padding: 10px 12px;
-  border: 1px solid var(--warn);
-  border-radius: var(--r-md);
-  background: color-mix(in oklch, var(--warn) 10%, transparent);
+  border: 1px solid color-mix(in oklch, var(--warn) 26%, transparent);
+  border-radius: var(--r-sm);
+  background: var(--warn-soft);
 }
 
 .warn__title {
@@ -1132,6 +1516,7 @@ button.row__caret:hover {
   margin-bottom: 6px;
   font-weight: 600;
   font-size: var(--fs-sm);
+  color: var(--warn);
 }
 
 .warn ul {
@@ -1151,4 +1536,25 @@ button.row__caret:hover {
 .small {
   font-size: var(--fs-sm);
 }
+
+/* B9 工具栏软胶囊风格（用 color-mix 混主题变量，深浅色都不会出现浅色底配浅字） */
+.toolbar .btn-soft {
+  border-radius: 999px;
+  background: color-mix(in oklch, var(--accent) 8%, var(--bg-panel));
+  border-color: color-mix(in oklch, var(--accent) 18%, transparent);
+  color: var(--text-primary);
+  font-weight: 500;
+  padding: 0 13px;
+}
+
+.toolbar .btn-soft:hover:not(:disabled) {
+  background: var(--accent-soft);
+  border-color: color-mix(in oklch, var(--accent) 36%, transparent);
+  color: var(--accent-strong);
+}
+
+.toolbar .btn-primary {
+  border-radius: 999px;
+}
+
 </style>

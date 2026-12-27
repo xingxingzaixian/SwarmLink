@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /**
- * 文件传输（弹层的「传输」页）：全局记录。
+ * 文件传输（传输一级页的任务卡）：全局记录。
  *
  * 它和右栏的「传输」页职责不同，不能合并：
  *   - 右栏：当前会话的进度，回答「我刚发的那个文件到哪了」；
@@ -74,7 +74,9 @@ onMounted(load)
 
     <div v-if="transfers.error" class="banner err">{{ transfers.error }}</div>
 
-    <TransferList :jobs="transfers.jobs" show-peer />
+    <div class="list-scroll scroll">
+      <TransferList :jobs="transfers.jobs" show-peer />
+    </div>
   </div>
 </template>
 
@@ -82,13 +84,24 @@ onMounted(load)
 .transfers {
   display: flex;
   flex-direction: column;
+  min-height: 0;
 }
 
 .bar {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   gap: 8px;
+  padding: 12px 18px;
+  border-bottom: 1px solid var(--divider);
   font-size: var(--fs-sm);
+}
+
+.list-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px 12px 14px;
 }
 
 .spacer {
@@ -96,7 +109,7 @@ onMounted(load)
 }
 
 .banner {
-  margin: 10px 20px 0;
+  margin: 10px 18px 0;
   border-radius: var(--r-md);
   border-bottom: 0;
 }

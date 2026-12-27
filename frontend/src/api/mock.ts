@@ -456,6 +456,125 @@ export function createMockApi(): SwarmApi {
     return { w, h, b64: canvas.toDataURL('image/jpeg', 0.8).split(',')[1] ?? '' }
   }
 
+  /** 覆盖层预览底图：与当前窗口等大的「模拟桌面」，方便浏览器里真框选、真标注、真取色。 */
+  function mockDesktopScreen(): { mime: string; width: number; height: number; scaleFactor: number; dataBase64: string } {
+    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1
+    const dipW = typeof window !== 'undefined' && window.innerWidth > 200 ? window.innerWidth : 1360
+    const dipH = typeof window !== 'undefined' && window.innerHeight > 200 ? window.innerHeight : 840
+    const w = Math.round(dipW * dpr)
+    const h = Math.round(dipH * dpr)
+    const canvas = document.createElement('canvas')
+    canvas.width = w
+    canvas.height = h
+    const g = canvas.getContext('2d')!
+    g.scale(dpr, dpr)
+
+    // 纸底与顶栏
+    g.fillStyle = '#f3f6f4'
+    g.fillRect(0, 0, dipW, dipH)
+    g.fillStyle = '#ffffff'
+    g.fillRect(0, 0, dipW, 56)
+    g.fillStyle = '#e2ece6'
+    g.fillRect(0, 56, dipW, 1)
+
+    // 左栏（窄轨 + 会话列）
+    g.fillStyle = '#eef5f0'
+    g.fillRect(0, 0, 64, dipH)
+    g.fillStyle = '#16a34a'
+    g.beginPath()
+    g.roundRect(14, 14, 36, 36, 10)
+    g.fill()
+    g.fillStyle = '#ffffff'
+    g.font = '700 18px sans-serif'
+    g.fillText('S', 25, 38)
+
+    g.fillStyle = '#ffffff'
+    g.fillRect(64, 57, 296, dipH - 57)
+    g.fillStyle = '#182622'
+    g.font = '700 19px sans-serif'
+    g.fillText('消息', 86, 98)
+    const names = ['产品群 · 部署自检联调', '林晓', '陈工 · 跨网段验证', '内网工具组', '王设计']
+    names.forEach((nm, i) => {
+      const y = 124 + i * 74
+      if (i === 0) {
+        g.fillStyle = '#dcfcef'
+        g.beginPath()
+        g.roundRect(76, y - 16, 272, 62, 14)
+        g.fill()
+      }
+      g.fillStyle = i % 2 === 0 ? '#16a34a' : '#64748b'
+      g.beginPath()
+      g.arc(106, y + 15, 20, 0, Math.PI * 2)
+      g.fill()
+      g.fillStyle = '#182622'
+      g.font = '600 13px sans-serif'
+      g.fillText(nm, 136, y + 10)
+      g.fillStyle = '#7d8f86'
+      g.font = '11px sans-serif'
+      g.fillText('TCP 直连正常 · 文件已送达', 136, y + 30)
+    })
+
+    // 聊天气泡区
+    g.fillStyle = '#15803d'
+    g.beginPath()
+    g.roundRect(dipW - 140, 78, 108, 34, 17)
+    g.fill()
+    const bubbles = [
+      { x: 410, y: 130, bw: 420, c: '#ffffff', t: '跨网段种子探测已经跑通，P-1 直连测试通过。' },
+      { x: 410, y: 205, bw: 360, c: '#ffffff', t: '下面这张拓扑图我截一下发到群里。' },
+      { x: dipW - 560, y: 285, bw: 320, c: '#dcfcee', t: '收到，顺便把 TCP 2425 端口标出来。' }
+    ]
+    for (const b of bubbles) {
+      g.fillStyle = b.c
+      g.beginPath()
+      g.roundRect(b.x, b.y, b.bw, 56, 16)
+      g.fill()
+      g.fillStyle = '#24352d'
+      g.font = '14px sans-serif'
+      g.fillText(b.t, b.x + 18, b.y + 33)
+    }
+
+    // 中间一张模拟配置面板，提供红/黄/绿/蓝色块供放大镜取色
+    g.fillStyle = '#ffffff'
+    g.beginPath()
+    g.roundRect(410, 380, 560, 270, 18)
+    g.fill()
+    g.fillStyle = '#182622'
+    g.font = '700 16px sans-serif'
+    g.fillText('跨网段前置条件 P-1 / P-2 / P-3 实探', 436, 422)
+    const swatches = [
+      { c: '#ef4444', t: 'P-1 阻断项' },
+      { c: '#f59e0a', t: '重启生效' },
+      { c: '#16a34a', t: '直连可达' },
+      { c: '#2563eb', t: '托管服务' }
+    ]
+    swatches.forEach((s, i) => {
+      const x = 436 + i * 132
+      g.fillStyle = s.c
+      g.beginPath()
+      g.roundRect(x, 448, 108, 48, 10)
+      g.fill()
+      g.fillStyle = '#182622'
+      g.font = '12px sans-serif'
+      g.fillText(s.t, x, 516)
+    })
+    g.fillStyle = '#e6efe9'
+    g.fillRect(436, 544, 504, 12)
+    g.fillStyle = '#16a34a'
+    g.fillRect(436, 544, 340, 12)
+    g.fillStyle = '#15803d'
+    g.font = '700 13px monospace'
+    g.fillText('P-1 已放行 TCP 2425 · 延迟 12ms', 436, 596)
+
+    return {
+      mime: 'image/jpeg',
+      width: w,
+      height: h,
+      scaleFactor: dpr,
+      dataBase64: canvas.toDataURL('image/jpeg', 0.88).split(',')[1] ?? ''
+    }
+  }
+
   function mockImageMessage(
     convId: string,
     senderId: string,
@@ -987,14 +1106,9 @@ export function createMockApi(): SwarmApi {
       throw new Error('mock 不支持焦点窗口截屏')
     },
     async getOverlayImage() {
-      // 一张 1x1 的黑图：够让覆盖层跑通，不占地方。
-      return {
-        mime: 'image/jpeg',
-        width: 1,
-        height: 1,
-        scaleFactor: 1,
-        dataBase64: '/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/wgALAAABAQEBAREA/8QAFAABAQAAAAAAAAAAAAAAAAAAAAf/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIQAxAAAAH/AP/EABQQAQAAAAAAAAAAAAAAAAAAACD/2gAIAQEAAT8Af//Z'
-      }
+      // 与窗口等大的模拟桌面：覆盖层是独立页面（/?mode=screenshot），
+      // 在浏览器预览里需要能真框选、标注和放大取色，1x1 黑图会把选区钳成 1px。
+      return mockDesktopScreen()
     },
     async overlayReady() {
       // 空实现：mock 里没有真窗口
@@ -1053,8 +1167,40 @@ export function createMockApi(): SwarmApi {
       return 0
     },
     async getPinImage() {
-      // 一张 1x1 的占位图：够让贴图窗口跑通，不占地方。
-      return { mime: 'image/jpeg', width: 1, height: 1, dataBase64: '' }
+      // 贴图窗口预览：画一张 640×400 的模拟截图片段，避免空 dataBase64 破图。
+      const c = document.createElement('canvas')
+      c.width = 640
+      c.height = 400
+      const g = c.getContext('2d')!
+      g.fillStyle = '#ffffff'
+      g.fillRect(0, 0, 640, 400)
+      g.fillStyle = '#f3f6f4'
+      g.fillRect(0, 0, 640, 56)
+      g.fillStyle = '#182622'
+      g.font = '700 18px sans-serif'
+      g.fillText('跨网段前置条件实探 · 部署自检', 28, 36)
+      const cards = [
+        { tag: 'P-1', title: '跨网段种子可 TCP 直连', ok: true },
+        { tag: 'P-2', title: '地址段无重叠', ok: true },
+        { tag: 'P-3', title: '服务端增强（可选）', ok: true }
+      ]
+      cards.forEach((cd, i) => {
+        const x = 28 + i * 198
+        g.strokeStyle = '#dbe5e0'
+        g.strokeRect(x, 84, 182, 120)
+        g.fillStyle = '#dcfce8'
+        g.fillRect(x + 14, 100, 40, 22)
+        g.fillStyle = '#15803d'
+        g.font = '700 12px sans-serif'
+        g.fillText(cd.tag, x + 22, 116)
+        g.fillStyle = '#182622'
+        g.font = '13px sans-serif'
+        g.fillText(cd.title, x + 14, 156)
+      })
+      g.fillStyle = '#16a34a'
+      g.font = '700 14px monospace'
+      g.fillText('#16A34A · TCP 2425 已放行', 28, 250)
+      return { mime: 'image/png', width: 640, height: 400, dataBase64: c.toDataURL('image/png').split(',')[1] ?? '' }
     },
     async closePin() {
       // 空实现：mock 里没有真窗口
@@ -1680,8 +1826,8 @@ export function createMockApi(): SwarmApi {
         running: true,
         port: 39080,
         urls: ['http://192.168.1.20:39080/'],
-        version: '0.1.8',
-        fileName: 'swarmlink-0.1.8-installer.exe',
+        version: '0.1.9',
+        fileName: 'swarmlink-0.1.9-installer.exe',
         size: 40 * 1024 * 1024,
         sha256: '9f2c1d4ab6e05c7381a9f6d2b4708ce13d5a92f6b07c4e3182ad6f95c0b7e2d4',
         error: ''

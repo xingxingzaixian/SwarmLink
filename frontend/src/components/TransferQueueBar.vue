@@ -22,11 +22,13 @@ import type { TransferJob } from '../api/types'
 import { useHotkeysStore } from '../stores/hotkeys'
 import { canPause, isPaused, useTransferStore } from '../stores/transfer'
 import { useUiStore } from '../stores/ui'
+import { useChatStore } from '../stores/chat'
 import { speedText, transferredBytes } from '../utils/format'
 
 const ui = useUiStore()
 const transfers = useTransferStore()
 const hotkeys = useHotkeysStore()
+const chat = useChatStore()
 
 /** 与传输列表同一口径：DTO 的 percent 可能是空的（刚建出来的壳）。 */
 function percentOf(j: TransferJob): number {
@@ -128,6 +130,14 @@ async function pauseAll(): Promise<void> {
  * 与暂停同理地忽略单条失败：最典型的失败是「对方也按着暂停」，
  * 那时正确的动作就是什么都不做（对方恢复后会自动继续）。
  */
+function openQueueDetail(): void {
+  if (chat.activeIsGroup) {
+    ui.openPanel('transfers')
+    return
+  }
+  ui.focusTransfer()
+}
+
 async function resumeAll(): Promise<void> {
   const targets = paused.value
   if (!targets.length || busy.value) return
@@ -153,147 +163,161 @@ async function resumeAll(): Promise<void> {
 
 <template>
   <Transition name="queue">
-    <div v-if="active.length" class="queue" role="status">
-      <!-- 顶部一条 2px 的整队进度：浮层里唯一允许用强调色的地方，
-           它要能被余光扫到，又不该像按钮那样抢注意力。 -->
-      <div class="queue-track" aria-hidden="true">
-        <div class="queue-fill" :style="{ transform: `scaleX(${percent / 100})` }" />
+    <div v-if="active.length" class="queue-wrap">
+      <div class="queue" role="status">
+        <span class="q-ico-wrap">
+          <Icon name="activity" :size="14" class="queue-ico" />
+        </span>
+        <span class="queue-title">{{ active.length }} 个任务进行中</span>
+
+        <span
+          class="queue-meta"
+          :title="`正在传 ${running.length} 个 / 全局并发上限 ${maxConcurrent || '未设置'}`"
+        >
+          并发 {{ running.length }}<template v-if="maxConcurrent">/{{ maxConcurrent }}</template>
+          <template v-if="speedText(speed)"> · {{ speedText(speed) }}</template>
+        </span>
+
+        <div class="bar-track" :title="`整队字节加权进度 ${percent}%`" aria-hidden="true">
+          <div class="bar-fill" :style="{ width: percent + '%' }" />
+        </div>
+
+        <button
+          v-if="running.length"
+          class="q-mini-btn"
+          :disabled="busy"
+          title="暂停所有正在传输的任务"
+          @click="pauseAll"
+        >
+          <Icon name="pause" :size="13" />
+        </button>
+        <button
+          v-else-if="paused.length"
+          class="q-mini-btn"
+          :disabled="busy"
+          title="恢复所有已暂停的任务"
+          @click="resumeAll"
+        >
+          <Icon name="play" :size="13" />
+        </button>
+
+        <button class="q-view" :title="hotkeys.withHint('查看传输进度明细', 'transfers')" @click="openQueueDetail">
+          {{ chat.activeIsGroup ? '查看全部传输' : '在抽屉中查看' }}
+        </button>
       </div>
-
-      <Icon name="activity" :size="14" class="queue-ico" />
-      <span class="queue-title">{{ active.length }} 个任务进行中</span>
-
-      <span
-        class="queue-chip"
-        :title="`正在传 ${running.length} 个 / 全局并发上限 ${maxConcurrent || '未设置'}（上限只约束本机发起的传输，接收由对方驱动）`"
-      >
-        并发 <b>{{ running.length }}</b><template v-if="maxConcurrent">/{{ maxConcurrent }}</template>
-      </span>
-
-      <span v-if="speedText(speed)" class="queue-chip" title="所有任务速率之和">
-        {{ speedText(speed) }}
-      </span>
-
-      <span class="spacer" />
-
-      <span v-if="totalBytes" class="queue-pct" title="当前未结束任务的字节加权进度">
-        {{ percent }}%
-      </span>
-
-      <button
-        v-if="running.length"
-        class="btn btn-soft"
-        :disabled="busy"
-        title="暂停所有正在传输的任务（等待中与批次排队中的不受影响）"
-        @click="pauseAll"
-      >
-        <Icon name="pause" :size="13" />暂停全部
-      </button>
-      <button
-        v-else-if="paused.length"
-        class="btn btn-soft"
-        :disabled="busy"
-        title="恢复所有已暂停的任务（被对方暂停的那些会跳过）"
-        @click="resumeAll"
-      >
-        <Icon name="play" :size="13" />全部恢复
-      </button>
-
-      <button class="btn btn-ghost" :title="hotkeys.withHint('打开完整传输列表', 'transfers')"
-        @click="ui.openPanel('transfers')">
-        查看
-      </button>
     </div>
   </Transition>
 </template>
 
 <style scoped>
+.queue-wrap {
+  display: flex;
+  justify-content: center;
+  flex: 0 0 auto;
+  padding: 8px 18px 12px;
+  pointer-events: none;
+}
+
 .queue {
-  position: fixed;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  /* 低于 Modal 的 100：弹层打开时它（连同它压暗的背景）不该浮在弹层之上 */
-  z-index: 90;
-  height: var(--queue-h);
+  pointer-events: auto;
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 0 16px;
-  /* 比面板再亮一档：它是一条浮在所有列之上的层，不该和左右栏融成一片 */
-  background: var(--bg-elevated);
-  border-top: 1px solid var(--divider-strong);
-  font-size: var(--fs-sm);
+  max-width: 100%;
+  height: 42px;
+  padding: 0 10px 0 14px;
+  background: var(--bg-panel);
+  border: 1px solid var(--divider);
+  border-radius: 999px;
+  box-shadow: 0 6px 20px -12px rgb(24 38 30 / 0.18);
+  font-size: var(--fs-xs);
   color: var(--text-secondary);
 }
 
-.queue-track {
-  position: absolute;
-  top: -1px;
-  left: 0;
-  right: 0;
-  height: 2px;
-  background: var(--bg-hover);
-}
-
-.queue-fill {
-  width: 100%;
-  height: 100%;
-  background: var(--accent);
-  transform-origin: left center;
-  /* 缩放而不是改宽度：进度每来一帧都要动一次，走 transform 不触发布局 */
-  transition: transform var(--dur-3) var(--ease);
+.q-ico-wrap {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: var(--accent-soft);
+  flex: 0 0 auto;
 }
 
 .queue-ico {
-  flex: 0 0 auto;
-  color: var(--accent);
+  color: var(--accent-strong);
 }
 
-/* 允许被压缩：窗口窄的时候先让这句话省略，而不是把右侧的按钮挤出屏幕 */
 .queue-title {
-  flex: 0 1 auto;
-  min-width: 0;
-  color: var(--text-primary);
-  font-weight: 500;
+  color: var(--accent-strong);
+  font-weight: 600;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.queue-meta {
+  color: var(--text-muted);
+  font-size: 11.5px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-/* 数字一律 mono：它们是「机器说的话」，与列表里的速率/大小同一口径 */
-.queue-chip,
-.queue-pct {
+.bar-track {
+  width: 84px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bg-sunken);
+  overflow: hidden;
   flex: 0 0 auto;
-  font-family: var(--font-mono);
-  font-size: var(--fs-xs);
-  color: var(--text-muted);
 }
 
-.queue-chip b {
+.bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width var(--dur-3) var(--ease);
+}
+
+.q-mini-btn {
+  width: 26px;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
   color: var(--text-secondary);
+  flex: 0 0 auto;
+}
+
+.q-mini-btn:hover:not(:disabled) {
+  background: var(--bg-sunken);
+  color: var(--accent-strong);
+}
+
+.q-view {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  color: var(--accent-strong);
+  font-size: 12px;
   font-weight: 600;
+  white-space: nowrap;
+  flex: 0 0 auto;
 }
 
-.queue-pct {
-  font-size: var(--fs-sm);
-  color: var(--text-primary);
-  font-variant-numeric: tabular-nums;
+.q-view:hover {
+  background: var(--accent-soft);
 }
 
-.spacer {
-  flex: 1 1 auto;
-}
-
-/* 进出场：从下方推上来。用 transform 而不是高度，避免每帧重排整页 */
 .queue-enter-active,
 .queue-leave-active {
-  transition: transform var(--dur-3) var(--ease), opacity var(--dur-3) var(--ease);
+  transition: opacity var(--dur-3) var(--ease), transform var(--dur-3) var(--ease);
 }
 
 .queue-enter-from,
 .queue-leave-to {
-  transform: translateY(100%);
+  transform: translateY(8px);
   opacity: 0;
 }
 </style>

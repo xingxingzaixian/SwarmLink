@@ -3,11 +3,14 @@ import { ref } from 'vue'
 
 import { getApi, type Group, type GroupMember } from '../api'
 import { memberStateLabel as memberStateLabelOfMember } from '../utils/group'
+import { onlineMemberCount } from '../utils/group'
+import { usePeersStore } from './peers'
 
 /** 群列表与成员管理（v1.0 上限 20 人）。 */
 export const useGroupStore = defineStore('group', () => {
   const groups = ref<Group[]>([])
   const error = ref('')
+  const peers = usePeersStore()
 
   const MAX_MEMBERS = 20
 
@@ -88,6 +91,11 @@ export const useGroupStore = defineStore('group', () => {
     return g.members.filter((m) => m.active).length
   }
 
+  /** 群内真实在线人数（active 且节点在线/已连接），与单聊状态灯同一判据。 */
+  function onlineCount(g: Group): number {
+    return onlineMemberCount(g.members, (id) => peers.byId(id))
+  }
+
   /** 本机在某群里是否还在群（面板据此决定显示「退出群」还是「已退出」）。 */
   function meIn(group: Group, selfId: string): GroupMember | undefined {
     return group.members.find((m) => m.nodeId === selfId)
@@ -140,6 +148,7 @@ export const useGroupStore = defineStore('group', () => {
     leave,
     activeCount,
     memberCount,
+    onlineCount,
     byId,
     meIn,
     memberStateLabel,

@@ -15,6 +15,7 @@ import EmojiPicker from '../components/EmojiPicker.vue'
 import GroupInfoPanel from '../components/GroupInfoPanel.vue'
 import Icon from '../components/Icon.vue'
 import ImageLightbox from '../components/ImageLightbox.vue'
+import TransferQueueBar from '../components/TransferQueueBar.vue'
 import { getApi } from '../api'
 import type { Message, Screenshot } from '../api/types'
 import { useFileSend } from '../composables/useFileSend'
@@ -66,7 +67,7 @@ const statusText = computed(() => {
   if (c.kind === 'group') {
     const g = groups.groups.find((x) => x.groupId === c.convId)
     if (!g) return '群聊'
-    return `群聊 · ${groups.activeCount(g)}/${groups.memberCount(g)} 在线 · 离线成员不接收消息`
+    return `群聊 · ${groups.onlineCount(g)}/${groups.memberCount(g)} 在线 · 离线成员不接收消息`
   }
   const p = peers.byId(c.peerId ?? '')
   if (!p) return '等待节点信息…'
@@ -79,7 +80,7 @@ const statusLive = computed(() => {
   if (!c) return false
   if (c.kind === 'group') {
     const g = groups.groups.find((x) => x.groupId === c.convId)
-    return !!g && groups.activeCount(g) > 0
+    return !!g && g.state !== 'dissolved' && groups.onlineCount(g) > 0
   }
   const p = peers.byId(c.peerId ?? '')
   return !!p && (p.connected || p.online)
@@ -648,22 +649,17 @@ async function restoreView(): Promise<void> {
         <button v-if="isGroup" class="icon-btn" title="群信息 / 成员管理" aria-label="群信息" @click="openInfo">
           <Icon name="info" :size="18" />
         </button>
-        <!-- 共享中心入口：与其他全局功能（设置/调试/传输）不同，这个是【日常会用】
-             的功能，藏在头像菜单里等于没有 —— 因此常驻顶栏，与主题切换并排。
-             带文字而不是纯图标：共享/上传类的图标在中文语境里认不出是「共享文件」，
-             而「认不出」正是它原来没人发现的原因。 -->
-        <button class="btn btn-soft share-entry" :class="{ on: ui.panel === 'share' }"
+        <button class="pill-soft share-entry" :class="{ on: ui.panel === 'share' }"
           :title="hotkeys.withHint('共享中心：发布目录给可见范围内的人，或下载他人的共享', 'share')"
           aria-label="打开共享中心" @click="ui.openPanel('share')">
-          <Icon name="share" :size="15" />
+          <Icon name="share" :size="14" />
           <span>共享中心</span>
         </button>
-        <!-- 三态循环：深色 → 浅色 → 跟随系统 → 深色。标题说明下一次点击会到哪。 -->
-        <button class="icon-btn"
-          :title="ui.theme === 'dark' ? '切换到浅色主题' : ui.theme === 'light' ? '切换到跟随系统' : '切换到深色主题'"
-          :aria-label="ui.theme === 'dark' ? '切换到浅色主题' : ui.theme === 'light' ? '切换到跟随系统' : '切换到深色主题'"
-          @click="ui.toggleTheme()">
-          <Icon :name="ui.theme === 'dark' ? 'sun' : ui.theme === 'light' ? 'moon' : 'monitor'" :size="18" />
+        <button class="pill-soft detail-pill" :class="{ on: ui.sideOpen }"
+          :title="ui.sideOpen ? '收起右侧详情与传输面板' : '展开右侧详情与传输面板'"
+          aria-label="切换详情与传输面板" @click="ui.toggleSide()">
+          <Icon name="panelRight" :size="14" />
+          <span>{{ ui.sideOpen ? '收起详情' : '展开详情' }}</span>
         </button>
       </div>
     </header>
@@ -676,7 +672,7 @@ async function restoreView(): Promise<void> {
 
     <div ref="scroller" class="stream scroll" @scroll="onScroll">
       <div v-if="!conv" class="empty welcome">
-        <Avatar seed="swarmlink" name="S" :size="64" shape="square" />
+        <div class="welcome-logo">S</div>
         <div class="empty-title">从左侧选择一位联系人开始</div>
         <div>
           同网段的节点会自动出现在列表里。<br />
@@ -723,143 +719,125 @@ async function restoreView(): Promise<void> {
     </div>
 
     <footer class="composer">
-      <div class="tools">
-        <button class="icon-btn" :disabled="!conv || sending || groupDissolved"
-          :title="groupDissolved ? '群已解散' : '发送文件'" aria-label="发送文件" @click="attach">
-          <Icon name="paperclip" :size="17" />
-        </button>
+      <div class="composer-card">
+        <div class="tools">
+          <div class="tool-main">
+            <button class="tool-pill" :disabled="!conv || sending || groupDissolved"
+              :title="groupDissolved ? '群已解散' : '发送文件'" @click="attach">
+              <Icon name="paperclip" :size="14" />文件
+            </button>
+            <button class="tool-pill" :disabled="!conv || sending || groupDissolved"
+              :title="groupDissolved ? '群已解散' : '发送文件夹'" @click="attachFolder">
+              <Icon name="folder" :size="14" />文件夹
+            </button>
+            <button class="tool-pill tool-pill--on" :disabled="!conv || groupDissolved || shotBusy"
+              title="截屏（保留本窗口）" @click="captureShot(SHOT_KEEP, shotDelay)">
+              <Icon name="camera" :size="14" />截图
+            </button>
+          </div>
 
-        <button class="icon-btn" :disabled="!conv || sending || groupDissolved"
-          :title="groupDissolved ? '群已解散' : '发送文件夹'" aria-label="发送文件夹" @click="attachFolder">
-          <Icon name="folder" :size="17" />
-        </button>
+          <span class="tool-div" />
 
-        <button class="icon-btn" :disabled="!conv || groupDissolved" :title="groupDissolved ? '群已解散' : '发送图片'"
-          aria-label="发送图片" @click="attachImage">
-          <Icon name="image" :size="17" />
-        </button>
+          <div class="tool-sub">
+            <button class="tool-ico" :disabled="!conv || groupDissolved" title="发送图片"
+              aria-label="发送图片" @click="attachImage">
+              <Icon name="image" :size="15" />
+            </button>
+            <button class="tool-ico" :disabled="!conv || groupDissolved || shotBusy"
+              :title="hotkeys.withHint('隐藏窗口截屏', 'screenshot')" aria-label="截屏（隐藏本窗口）"
+              @click="captureShot(SHOT_HIDE, shotDelay)">
+              <Icon name="cameraOff" :size="15" />
+            </button>
+            <select class="shot-delay" :disabled="!conv || groupDissolved || shotBusy"
+              title="延时截屏" aria-label="延时截屏秒数" v-model.number="shotDelay">
+              <option :value="0">立即</option>
+              <option :value="3">延时 3s</option>
+              <option :value="5">延时 5s</option>
+              <option :value="10">延时 10s</option>
+            </select>
+            <button class="tool-ico" :disabled="!conv || groupDissolved || shotBusy"
+              title="截当前显示器（整屏选区）" aria-label="截当前显示器"
+              @click="captureDisplay(SHOT_HIDE, shotDelay)">
+              <Icon name="maximize" :size="15" />
+            </button>
+            <button class="tool-ico" :disabled="!conv || groupDissolved || shotBusy"
+              title="截焦点窗口" aria-label="截焦点窗口" @click="captureFocusedWindow(SHOT_HIDE, shotDelay)">
+              <Icon name="square" :size="14" />
+            </button>
+            <button class="tool-ico" :disabled="shotBusy" title="恢复最近关闭的贴图"
+              aria-label="恢复贴图" @click="restoreLastPin">
+              <Icon name="pushpin" :size="15" />
+            </button>
+          </div>
 
-        <!-- 截屏：保留/隐藏本窗；延时 0/3/5/10（默认完成进剪贴板，Ctrl+Enter 才进草稿）。 -->
-        <button class="icon-btn" :disabled="!conv || groupDissolved || shotBusy" title="截屏" aria-label="截屏（保留本窗口）"
-          @click="captureShot(SHOT_KEEP, shotDelay)">
-          <Icon name="camera" :size="17" />
-        </button>
-        <button class="icon-btn" :disabled="!conv || groupDissolved || shotBusy"
-          :title="hotkeys.withHint('隐藏窗口截屏', 'screenshot')" aria-label="截屏（隐藏本窗口）"
-          @click="captureShot(SHOT_HIDE, shotDelay)">
-          <Icon name="cameraOff" :size="17" />
-        </button>
-        <select
-          class="shot-delay"
-          :disabled="!conv || groupDissolved || shotBusy"
-          title="延时截屏"
-          aria-label="延时截屏秒数"
-          v-model.number="shotDelay"
-        >
-          <option :value="0">立即</option>
-          <option :value="3">延时 3s</option>
-          <option :value="5">延时 5s</option>
-          <option :value="10">延时 10s</option>
-        </select>
-        <button
-          class="icon-btn"
-          :disabled="!conv || groupDissolved || shotBusy"
-          title="截当前显示器（整屏选区）"
-          aria-label="截当前显示器"
-          @click="captureDisplay(SHOT_HIDE, shotDelay)"
-        >
-          <Icon name="maximize" :size="17" />
-        </button>
-        <button
-          class="icon-btn"
-          :disabled="!conv || groupDissolved || shotBusy"
-          title="截焦点窗口"
-          aria-label="截焦点窗口"
-          @click="captureFocusedWindow(SHOT_HIDE, shotDelay)"
-        >
-          <Icon name="square" :size="17" />
-        </button>
-        <button
-          class="icon-btn"
-          :disabled="shotBusy"
-          title="恢复最近关闭的贴图"
-          aria-label="恢复贴图"
-          @click="restoreLastPin"
-        >
-          <Icon name="pushpin" :size="17" />
-        </button>
+          <span class="spacer" />
 
-        <div class="emoji-wrap">
-          <button class="icon-btn" data-emoji-toggle :disabled="!conv" title="表情" aria-label="插入表情"
-            @click="emojiOpen = !emojiOpen">
-            <Icon name="smile" :size="17" />
-          </button>
-          <EmojiPicker v-if="emojiOpen" class="emoji-pop" @pick="insertEmoji" @close="emojiOpen = false" />
-        </div>
-
-        <button class="icon-btn" :disabled="!conv || !canClear(chat.activeMessages.length)" title="清空聊天区（不删除消息，可随时查看历史）"
-          aria-label="清空聊天区" @click="clearView">
-          <Icon name="trash" :size="17" />
-        </button>
-
-        <button class="icon-btn" :disabled="!conv || !canRestore(chat.clearedAtOf(conv.convId))"
-          title="查看历史（恢复显示被清空的消息）" aria-label="查看历史" @click="restoreView">
-          <Icon name="clock" :size="17" />
-        </button>
-
-        <span class="spacer" />
-      </div>
-
-      <!-- 截屏草稿：截完先落在输入框上方，可丢可重截，点发送才发出去。
-           刻意不直接发：聊天里的内容无法撤回（见 ChatBubble 的说明），
-           而截屏是一个很容易误点的动作。 -->
-      <div v-if="shotDraft" class="shot-draft">
-        <img v-if="shotPreview" class="shot-draft__thumb" :src="shotPreview" alt="截屏草稿" />
-        <div class="shot-draft__meta">
-          <div class="shot-draft__name nowrap">{{ shotName }}</div>
-          <div class="shot-draft__size">
-            {{ shotDraft.width }}×{{ shotDraft.height }}
+          <div class="tool-sub tool-sub--right">
+            <div class="emoji-wrap">
+              <button class="tool-ico" data-emoji-toggle :disabled="!conv" title="表情" aria-label="插入表情"
+                @click="emojiOpen = !emojiOpen">
+                <Icon name="smile" :size="16" />
+              </button>
+              <EmojiPicker v-if="emojiOpen" class="emoji-pop" @pick="insertEmoji" @close="emojiOpen = false" />
+            </div>
+            <button class="tool-ico" :disabled="!conv || !canClear(chat.activeMessages.length)"
+              title="清空聊天区（不删除消息，可随时查看历史）" aria-label="清空聊天区" @click="clearView">
+              <Icon name="trash" :size="15" />
+            </button>
+            <button class="tool-ico" :disabled="!conv || !canRestore(chat.clearedAtOf(conv.convId))"
+              title="查看历史（恢复显示被清空的消息）" aria-label="查看历史" @click="restoreView">
+              <Icon name="clock" :size="15" />
+            </button>
           </div>
         </div>
-        <div class="shot-draft__acts">
-          <button class="btn btn-soft" title="重新截一张" @click="reshoot">重截</button>
-          <button class="icon-btn" title="丢弃这张截图" aria-label="丢弃截图" @click="discardShot">
-            <Icon name="x" :size="15" />
-          </button>
-        </div>
-      </div>
 
-      <div class="entry">
-        <!-- @提及候选：贴着输入框上沿弹出，不占据正文空间 -->
-        <div v-if="mentionCandidates.length" class="mention-pop">
-          <button v-for="m in mentionCandidates" :key="m.nodeId" class="mention-item" @click="pickMention(m.name)">
-            <Avatar :seed="m.nodeId" :name="m.name" :size="22" :online="null" />
-            <span class="nowrap">{{ m.name }}</span>
-          </button>
+        <div v-if="shotDraft" class="shot-draft">
+          <img v-if="shotPreview" class="shot-draft__thumb" :src="shotPreview" alt="截屏草稿" />
+          <div class="shot-draft__meta">
+            <div class="shot-draft__name nowrap">{{ shotName }}</div>
+            <div class="shot-draft__size">{{ shotDraft.width }}×{{ shotDraft.height }}</div>
+          </div>
+          <div class="shot-draft__acts">
+            <button class="btn btn-soft" title="重新截一张" @click="reshoot">重截</button>
+            <button class="icon-btn" title="丢弃这张截图" aria-label="丢弃截图" @click="discardShot">
+              <Icon name="x" :size="15" />
+            </button>
+          </div>
         </div>
 
-        <textarea ref="draftEl" v-model="draft" class="scroll" :disabled="!conv || groupDissolved" rows="1"
-          :placeholder="!conv
-            ? '先选择一个会话'
-            : groupDissolved
-              ? '该群已解散'
-              : '输入消息…（Enter 发送，Shift+Enter 换行）'
-            " @keydown="onKeydown" @input="refreshMention" @click="refreshMention"
-          @compositionstart="onCompositionStart" @compositionend="onCompositionEnd" />
-        <button class="send" :disabled="!conv || groupDissolved || (!draft.trim() && !shotDraft)" title="发送"
-          aria-label="发送" @click="submit">
-          <Icon name="send" :size="18" />
-        </button>
-      </div>
+        <div class="entry">
+          <div v-if="mentionCandidates.length" class="mention-pop">
+            <button v-for="m in mentionCandidates" :key="m.nodeId" class="mention-item" @click="pickMention(m.name)">
+              <Avatar :seed="m.nodeId" :name="m.name" :size="22" :online="null" />
+              <span class="nowrap">{{ m.name }}</span>
+            </button>
+          </div>
 
-      <!-- 原生对话框不可用时的兜底（浏览器预览 / 无 GUI 环境） -->
-      <div v-if="ui.pathInputVisible" class="fallback">
-        <input v-model="pathInput" class="mono" placeholder="文件绝对路径，例如 D:\releases\build.zip"
-          @keydown.enter="sendTypedPath" />
-        <button class="btn btn-primary" @click="sendTypedPath">发送</button>
-        <button class="btn btn-soft" @click="ui.hidePathInput()">取消</button>
+          <textarea ref="draftEl" v-model="draft" class="scroll" :disabled="!conv || groupDissolved" rows="2"
+            :placeholder="!conv
+              ? '先选择一个会话'
+              : groupDissolved
+                ? '该群已解散'
+                : '输入消息…（Enter 发送，Shift+Enter 换行）'
+              " @keydown="onKeydown" @input="refreshMention" @click="refreshMention"
+            @compositionstart="onCompositionStart" @compositionend="onCompositionEnd" />
+          <button class="send" :disabled="!conv || groupDissolved || (!draft.trim() && !shotDraft)" title="发送"
+            aria-label="发送" @click="submit">
+            <Icon name="send" :size="18" />
+          </button>
+        </div>
+
+        <div v-if="ui.pathInputVisible" class="fallback">
+          <input v-model="pathInput" class="mono" placeholder="文件绝对路径，例如 D:\releases\build.zip"
+            @keydown.enter="sendTypedPath" />
+          <button class="btn btn-primary" @click="sendTypedPath">发送</button>
+          <button class="btn btn-soft" @click="ui.hidePathInput()">取消</button>
+        </div>
       </div>
     </footer>
+
+    <!-- 方案 B：传输队列浮条收在中栏底部居中，不再横跨整个窗口底部 -->
+    <TransferQueueBar />
 
     <ImageLightbox v-if="zoomed" :message="zoomed" @close="zoomed = null" />
 
@@ -1012,8 +990,14 @@ async function restoreView(): Promise<void> {
 }
 
 .welcome {
-  gap: 10px;
+  gap: 12px;
   padding-top: 56px;
+  line-height: 1.8;
+}
+
+.welcome .empty-title {
+  font-size: var(--fs-xl);
+  font-weight: 600;
 }
 
 /* ---------------------------------------------------------------- 输入区 */
@@ -1040,11 +1024,14 @@ async function restoreView(): Promise<void> {
   position: relative;
 }
 
-/* 面板向上弹出：它挂在输入框上方，向下弹会盖住输入区 */
+/* 面板向上弹出：挂在输入框上方，向下弹会盖住输入区。
+   右缘对齐触发按钮右缘向左展开 —— 表情钮在工具栏最右侧，若用 left:0
+   向右伸 268px 会超出聊天区并被 .app 的 overflow:hidden 裁掉。 */
 .emoji-pop {
   position: absolute;
   bottom: calc(100% + 8px);
-  left: 0;
+  right: 0;
+  left: auto;
   z-index: 20;
 }
 
@@ -1271,4 +1258,5 @@ async function restoreView(): Promise<void> {
   font-weight: 600;
   color: var(--text-primary);
 }
+
 </style>

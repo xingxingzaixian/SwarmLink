@@ -8,12 +8,11 @@
  * 网格点阵（见 style.css 与 ChatView.vue）。因此这里只负责一件事：
  * 三栏的栅格与降级。布局不做任何业务判断，跨栏联动全部走 store。
  */
-import { onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 
 import ChatView from './views/ChatView.vue'
 import ContactPanel from './components/ContactPanel.vue'
 import SidePanel from './components/SidePanel.vue'
-import TransferQueueBar from './components/TransferQueueBar.vue'
 import UpdatePrompt from './components/UpdatePrompt.vue'
 import ClosePrompt from './components/ClosePrompt.vue'
 import SearchPanel from './views/SearchPanel.vue'
@@ -44,7 +43,24 @@ const mock = ref(false)
 
 let timer: number | undefined
 
+/** 窄轨右侧的一级页面（共享文件 / 设置 / 调试面板 / 文件传输）：保留 64px 窄轨，替换右侧会话列、聊天区与检查器 */
+const inlinePage = computed(
+  () => ui.panel === 'share' || ui.panel === 'settings' || ui.panel === 'debug' || ui.panel === 'transfers'
+)
+
+/** 设置 / 调试面板 / 文件传输合并为同一个内嵌页，通过页头三胶囊切换（组件不重挂载） */
+const systemPage = computed(
+  () => ui.panel === 'settings' || ui.panel === 'debug' || ui.panel === 'transfers'
+)
+
+const overlayMq = window.matchMedia('(max-width: 1180px)')
+function onOverlayMqChange(e: MediaQueryListEvent): void {
+  // 进入覆盖抽屉断点时自动收起，避免浮层突然弹出并盖住顶栏开关按钮
+  if (e.matches) ui.closeSide()
+}
+
 onMounted(async () => {
+  overlayMq.addEventListener('change', onOverlayMqChange)
   // 快捷键派发器先装上：它每次按键都从 store 现读键位，不缓存，
   // 因此「先装监听、后读配置」不会出现用错键位的问题。
   installHotkeys()
@@ -101,37 +117,35 @@ watch(
 )
 
 onUnmounted(() => {
+  overlayMq.removeEventListener('change', onOverlayMqChange)
   if (timer) window.clearInterval(timer)
   uninstallHotkeys()
 })
 </script>
 
 <template>
-  <div class="app" :class="{ 'with-queue': transfers.activeJobs.length > 0 }">
+  <div
+    class="app"
+    :class="{ 'side-closed': !ui.sideOpen, 'inline-page-mode': inlinePage }"
+  >
     <ContactPanel :mock="mock" />
-    <ChatView />
-    <SidePanel />
+    <ChatView v-show="!inlinePage" />
+    <!-- v-show 保留组件内部滚动与页签状态；.side-closed 负责把栅格第三轨一并去掉 -->
+    <SidePanel v-show="ui.sideOpen && !inlinePage" class="inspector" />
+
+    <!-- 共享文件（B9）与「设置 / 调试面板 / 文件传输」合并壳（B3/B10）都是窄轨右侧的一级页面：
+         保留 64px 窄轨、隐藏会话列与检查器，右侧整片替换（v-show 保留聊天草稿与滚动位置）。 -->
+    <ShareDialog v-if="ui.panel === 'share'" />
+    <SettingsDialog v-else-if="systemPage" />
 
     <Transition name="toast">
       <div v-if="ui.toast" class="toast">{{ ui.toast }}</div>
     </Transition>
 
-    <!-- 全局传输队列浮层（规格 1.1）。有没有它由它自己那一个条件决定，
-         外壳只负责「有它时让出 --queue-h」—— 判据同源（store.activeJobs），
-         所以不会出现留了空间却没有浮层的空档。 -->
-    <TransferQueueBar />
   </div>
 
-  <!-- 搜索聊天记录也是独立弹框：它是「整窗两栏」（左筛选 + 右结果），
-       塞进设置那种页签组里没有意义；而且它需要一个初始关键词。 -->
+  <!-- 搜索聊天记录仍是独立弹框：它需要带一个初始关键词压在当前页面之上。 -->
   <SearchPanel v-if="ui.panel === 'search'" />
-
-  <!-- 共享中心是独立弹框：它的形态（左右分栏 + 文件表格 + 一排动作）与
-       「设置 / 调试 / 传输」那种单列表单完全不同，塞进同一个页签组里只会两边都别扭。 -->
-  <ShareDialog v-else-if="ui.panel === 'share'" />
-  <!-- 兜底必须排在最后，且是「还有别的面板」而不是「panel 非空」：
-       SettingsDialog 自己不认 'search'，会把未知值当成 'settings' 渲染成一片设置页。 -->
-  <SettingsDialog v-else-if="ui.panel" />
 
   <!-- 更新确认框与其它弹层【并列】而不是二选一：它由后端状态驱动（下载完成），
        而不是由 ui.panel 驱动；用户正在设置页里也可能收到它。 -->
@@ -145,43 +159,79 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+/* 方案 B 四栏布局：左栏（64 窄轨 + --list-w 会话列）+ 弹性聊天区 + 360 检查器。
+   ContactPanel 作为整体占第 1 轨、ChatView 占第 2 轨、SidePanel 占第 3 轨 ——
+   不用 :nth-child 定位，后续弹层增删不会错位。 */
 .app {
   display: grid;
-  /* 中栏用 minmax(0,1fr)：不写 min 的话，长消息会把栅格撑破 */
   grid-template-columns: var(--rail-w) minmax(0, 1fr) var(--side-w);
   height: 100%;
   overflow: hidden;
 }
 
-/* 中等窗口先压缩两侧，保证聊天区不被挤到没法读 */
+.app.side-closed {
+  grid-template-columns: var(--rail-w) minmax(0, 1fr);
+}
+
+.inspector {
+  min-width: 0;
+}
+
+/* A-R1（≤1180）：检查器不再挤占聊天栅格，改为右侧覆盖抽屉；
+   会话列收窄到 252px（左栏合计 64 + 252 = 316px）。默认 1180 窗口也走这一档，
+   ui.sideOpen 初始为 false，由聊天区顶栏「详情与传输」按钮按需唤出。 */
 @media (max-width: 1180px) {
-  .app {
-    grid-template-columns: 252px minmax(0, 1fr) 286px;
+  .app,
+  .app.side-closed {
+    --list-w: 252px;
+    grid-template-columns: var(--rail-w) minmax(0, 1fr);
+  }
+
+  .app .inspector {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 60;
+    width: min(var(--inspector-overlay-w), calc(100vw - 72px));
+    box-shadow: var(--shadow-lg);
   }
 }
 
-/* 再窄就只保留「人 + 对话」这两件最核心的事（桌面端正常不会走到这里） */
+/* A-R2（≤940）：会话列再收窄到 232px（左栏合计 296px）；覆盖抽屉仍在原处，
+   入口仍是聊天区顶栏的「详情与传输」按钮。 */
 @media (max-width: 940px) {
-  .app {
-    grid-template-columns: 232px minmax(0, 1fr);
+  .app,
+  .app.side-closed {
+    --list-w: 232px;
+    grid-template-columns: var(--rail-w) minmax(0, 1fr);
   }
 
-  .app > :nth-child(3) {
-    display: none;
+  .app .inspector {
+    width: min(340px, calc(100vw - 64px));
   }
 }
 
-/* 底部浮层占位：不让出这一档内边距，左栏底部的「加好友」、右栏底部的按钮
-   和输入框都会有一段被浮层压住（浮层是 fixed，不参与栅格）。 */
-.app.with-queue {
-  padding-bottom: var(--queue-h);
+/* 窄轨右侧一级页模式（共享 / 设置 / 调试 / 传输，覆盖上面所有断点的三栏设置）：
+   只留 64px 窄轨 + 一级页主体，隐藏会话列与检查器。 */
+.app.inline-page-mode,
+.app.inline-page-mode.side-closed {
+  grid-template-columns: var(--nav-w) minmax(0, 1fr);
 }
 
-/* 轻提示默认贴在视口底部 30px —— 浮层出现时它正好落在浮层上，跟着抬上去。
-   `--queue-h` 是两者唯一的耦合点（见 style.css 的布局尺寸段）。 */
-.app.with-queue .toast {
-  bottom: calc(30px + var(--queue-h));
+.app.inline-page-mode :deep(.rail) {
+  grid-template-columns: var(--nav-w);
 }
+
+.app.inline-page-mode :deep(.session-col) {
+  display: none;
+}
+
+.app.inline-page-mode :deep(.inspector) {
+  display: none;
+}
+
+
 
 /* 轻提示只负责进出场动画；外观在 style.css 的 .toast 里（全局只此一份） */
 .toast-enter-active,

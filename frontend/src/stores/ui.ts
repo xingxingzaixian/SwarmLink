@@ -67,9 +67,19 @@ function persistTheme(t: Theme): void {
   }
 }
 
+/** 右栏初始是否展开：宽屏默认停靠展开；≤1180 默认收起（该档右栏为覆盖抽屉，不抢首屏聊天宽度）。 */
+function defaultSideOpen(): boolean {
+  try {
+    return window.innerWidth > 1180
+  } catch {
+    return true
+  }
+}
+
 export const useUiStore = defineStore('ui', () => {
   const panel = ref<PanelKind>('')
   const sideMode = ref<SideMode>('info')
+  const sideOpen = ref(defaultSideOpen())
 
   /**
    * 用户是否手动接管了右栏。
@@ -239,10 +249,24 @@ export const useUiStore = defineStore('ui', () => {
     searchSeed.value = ''
   }
 
-  /** 展示传输：由「发送文件」等主动行为触发，因此解除手动接管。 */
+  /** 打开 / 关闭右栏检查器（宽屏为停靠栏，≤1180 为覆盖抽屉）。 */
+  function openSide(): void {
+    sideOpen.value = true
+  }
+
+  function closeSide(): void {
+    sideOpen.value = false
+  }
+
+  function toggleSide(force?: boolean): void {
+    sideOpen.value = force ?? !sideOpen.value
+  }
+
+  /** 展示传输：由「发送文件」等主动行为触发，因此解除手动接管并展开右栏。 */
   function focusTransfer(): void {
     sideMode.value = 'transfer'
     pinned.value = false
+    sideOpen.value = true
   }
 
   /** 用户手动切回资料：接管右栏，交由用户决定看什么。 */
@@ -277,6 +301,10 @@ export const useUiStore = defineStore('ui', () => {
   return {
     panel,
     sideMode,
+    sideOpen,
+    openSide,
+    closeSide,
+    toggleSide,
     pinned,
     theme,
     systemDark,
